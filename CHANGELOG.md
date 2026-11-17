@@ -2,6 +2,12 @@
 
 Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/) düzenindedir: yeni özellik ikinci, yalnızca düzeltme üçüncü sayıyı artırır. Ayrıntılı geçmiş `git log` içindeki `F<numara>` commit'lerindedir.
 
+## 2.58.2 — 2026-11-17
+
+### Düzeltilen
+
+- Sesli okumada Oynat düğmesi bölüm açılırken bulunan hazır kayıtları kullanır. Bölüm seçili sesle tamamen hazırsa diğer seslerin taranmasını beklemez. Kısmen hazır bölümlerde ses motoru ilk eksik kayda gelindiğinde yüklenir.
+
 ## 2.58.1 — 2026-11-11
 
 ### Düzeltilen

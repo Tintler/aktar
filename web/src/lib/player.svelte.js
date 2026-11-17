@@ -32,11 +32,14 @@ let breaks = new Set();   // indices of sentences that end a paragraph
 let pauses = { ...PAUSE_DEFAULTS };
 let scope = { book: null, language: 'tr' };   // where rendered sentences are cached
 let plan = { start: [], end: [], ready: [] };   // F186: per sentence, its group's first/last sentence, cached
+let plannedGroups = null;
 let context = null;
 let source = null;
 let follow = null;        // interval moving the highlight through a group
-let currentEnd = -1;      // last sentence of the group being played
 let generation = 0;
+let engineLoaded = false;
+let rendered = false;
+const cacheMiss = new Error('Ses dosyası bulunamadı.');
 const cache = new Map();
 const hooks = { onsentence: () => {}, onend: () => {}, onerror: () => {} };
 
@@ -45,12 +48,15 @@ export function setHooks(next) {
 }
 
 export function setSentences(list, where = {}) {
+  generation++;
+  engineLoaded = rendered = false;
   sentences = list;
   breaks = where.breaks ?? new Set();
   scope = { book: where.book ?? null, language: where.language || 'tr' };
   player.total = list.length;
   player.from = player.to = -1;
-  plan ={ start: [], end: [], ready: [] };
+  plannedGroups = null;
+  plan = { start: [], end: [], ready: [] };
   cache.clear();
 }
 
@@ -64,14 +70,15 @@ function groupEnd(index) {
   return plan.end[index] ?? index;
 }
 
-// Asks the back end how this chapter is grouped; a changed plan drops prefetched audio.
-async function loadPlan() {
-  const result = await call('tts_plan', scope.book, sentences, player.speed, scope.language, [...breaks]).catch(() => null);
+// The reader shares one chapter plan with the prepared count and voice picker.
+function usePlan(groups) {
+  if (groups === plannedGroups) return;
+  plannedGroups = groups;
   const next = { start: [], end: [], ready: [] };
-  for (const [start, end, ready] of Array.isArray(result?.groups) ? result.groups : []) {
+  for (const [start, end, ready] of groups) {
     for (let i = start; i <= end; i++) { next.start[i] = start; next.end[i] = end; next.ready[i] = ready; }
   }
-  if (JSON.stringify(next) !== JSON.stringify(plan)) cache.clear();
+  cache.clear();
   plan = next;
 }
 
@@ -97,12 +104,15 @@ function fetchSentence(index) {
   const key = `${index}-${end}@${player.speed}`;
   if (!cache.has(key)) {
     const text = end > index ? sentences.slice(index, end + 1) : sentences[index];
-    const promise = call('tts_say', text, player.speed, scope.book, scope.language).then(async (result) => {
+    const list = sentences;
+    const promise = call('tts_say', text, player.speed, scope.book, scope.language, null, !engineLoaded).then(async (result) => {
+      if (result?.cache_miss) throw cacheMiss;
       if (!result || result.error) throw new Error(result?.error ?? 'Ses üretilemedi.');
       if (!result.audio) return null;
+      if (result.cached === false && list === sentences) rendered = true;
       return context.decodeAudioData(base64Buffer(result.audio));
     });
-    promise.catch(() => cache.delete(key));
+    promise.catch(() => { if (cache.get(key) === promise) cache.delete(key); });
     cache.set(key, promise);
   }
   return cache.get(key);
@@ -110,9 +120,23 @@ function fetchSentence(index) {
 
 function prefetchAfter(end) {
   for (let next = end + 1, count = 0; next < sentences.length && count < PREFETCH; count++) {
+    if (!engineLoaded && !plan.ready[next]) break;
     fetchSentence(next);
     next = groupEnd(next) + 1;
   }
+}
+
+async function readBuffer(index, token) {
+  try {
+    return await fetchSentence(index);
+  } catch (error) {
+    if (token !== generation || error !== cacheMiss) throw error;
+  }
+  const loaded = await hooks.loadEngine();
+  if (token !== generation) return null;
+  if (!loaded) { stop(); return null; }
+  engineLoaded = true;
+  return fetchSentence(index);
 }
 
 function stopSource() {
@@ -154,18 +178,25 @@ async function playIndex(index) {
     hooks.onend();
     return;
   }
+  player.waiting = true;
+  try {
+    const groups = await hooks.groups();
+    if (token !== generation) return;
+    usePlan(groups);
+  } catch (error) {
+    if (token === generation) { stop(); hooks.onerror(error.message); }
+    return;
+  }
   // A prepared group is read whole: starting inside it begins at its first sentence instead of rendering again.
   if (plan.ready[index] && plan.start[index] < index) index = plan.start[index];
   player.index = index;
-  player.waiting = true;
   hooks.onsentence(index);
   const end = groupEnd(index);
-  currentEnd = end;
   player.from = index;
   player.to = end;
   let buffer;
   try {
-    buffer = await fetchSentence(index);
+    buffer = await readBuffer(index, token);
   } catch (error) {
     if (token !== generation) return;
     player.waiting = false;
@@ -175,20 +206,21 @@ async function playIndex(index) {
   }
   if (token !== generation) return;
   player.waiting = false;
-  prefetchAfter(end);
   if (!buffer) { playIndex(end + 1); return; }
   source = context.createBufferSource();
   source.buffer = withPause(buffer, end);
   source.connect(context.destination);
   source.onended = () => { if (token === generation && player.playing) playIndex(end + 1); };
   source.start();
+  prefetchAfter(end);
   followGroup(index, end, buffer, token);
 }
 
 export async function play(index = player.index) {
+  const token = ++generation;
   context ??= new AudioContext();
   if (context.state === 'suspended') await context.resume();
-  await loadPlan();
+  if (token !== generation) return;
   player.active = true;
   player.playing = true;
   await playIndex(index < 0 ? 0 : index);
@@ -221,6 +253,8 @@ export function stop() {
   player.active = player.playing = player.waiting = false;
   player.index = player.from = player.to = -1;
   cache.clear();
+  engineLoaded = false;
+  if (rendered) { rendered = false; hooks.onrendered(); }
 }
 
 export function step(delta) {
@@ -236,5 +270,4 @@ export function setSpeed(speed) {
   player.speed = speed;
   // Already prefetched sentences used the old speed; the current one finishes as it is.
   for (const key of [...cache.keys()]) if (!key.endsWith(`@${speed}`)) cache.delete(key);
-  if (player.active && player.index >= 0) prefetchAfter(Math.max(currentEnd, player.index));
 }

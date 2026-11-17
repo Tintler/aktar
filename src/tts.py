@@ -581,7 +581,7 @@ class Engines:
             duration = clip.getnframes() / clip.getframerate()
         return {'audio': base64.b64encode(data).decode('ascii'), 'duration': duration}
 
-    def say(self, text, speed=1.0, book=None, language='tr', override=None, tag=None):
+    def say(self, text, speed=1.0, book=None, language='tr', override=None, tag=None, cache_only=False):
         """One sentence as base64 WAV: from the book's cache when it was rendered before, else from the engine.
         `tag`: emotion tag chosen by the caller (F172); None reads the book's own (F168).
         F177: `text` may be a list of consecutive sentences (group_chars) read in one request; each sentence keeps
@@ -593,6 +593,8 @@ class Engines:
         path = self._cache_path(book, text, speed, language, override, tag)
         if path is not None and path.exists():
             return dict(self._clip(path.read_bytes()), cached=True)
+        if cache_only:
+            return {'cache_miss': True}
         casting = self._casting(book)
         with self._voice_lock if casting else contextlib.nullcontext():
             worker = self._ready_worker()

@@ -336,10 +336,11 @@ class TtsMixin:
         override = self._voice_override(voice)
         return self._engines().load(self._override_language(override, language), device, override)
 
-    def tts_say(self, text, speed=1.0, book=None, language='tr', voice=None):
+    def tts_say(self, text, speed=1.0, book=None, language='tr', voice=None, cache_only=False):
         try:
             override = self._voice_override(voice)
-            return self._engines().say(text, speed, book, self._override_language(override, language), override)
+            return self._engines().say(text, speed, book, self._override_language(override, language), override,
+                                       cache_only=cache_only)
         except Exception as error:
             return _error(error)
 
@@ -748,7 +749,8 @@ class TtsMixin:
     def tts_plan(self, book, sentences, speed=1.0, language='tr', breaks=None):
         """F186: okuyucunun cumleleri hangi gruplarla isteyecegi (Hazirla ile ayni): {'groups': [[bas, son, hazir]]}."""
         try:
-            return {'groups': self._engines().plan(book, sentences, speed, language or 'tr', breaks)}
+            view = self._engines().with_prefs(self.ui_prefs().get('tts', {}), {})
+            return {'groups': view.plan(book, sentences, speed, language or 'tr', breaks)}
         except Exception as error:
             return _error(error)
 

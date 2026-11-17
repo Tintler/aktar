@@ -198,9 +198,10 @@ class EnginesTests(unittest.TestCase):
         self.assertEqual(self.engines.plan(book, ['Bir cümle.', ' ', 'Üç.', 'İki.'], 1.0, 'tr', []),
                          [[0, 0, True], [1, 1, False], [2, 2, False], [3, 3, True]])   # F186: no grouping engine
         self.engines.shutdown()                                                   # no engine running now
-        replay = self.engines.say('İki.', 1.0, book)
+        replay = self.engines.say('İki.', 1.0, book, cache_only=True)
         self.assertTrue(replay['cached'])
         self.assertEqual(base64.b64decode(replay['audio'])[:4], b'RIFF')
+        self.assertEqual(self.engines.say('Eksik.', 1.0, book, cache_only=True), {'cache_miss': True})
         with self.assertRaises(RuntimeError):
             self.engines.say('Üç.', 1.0, book)                                    # not prepared, no engine
         path = self.app / 'bolum.wav'

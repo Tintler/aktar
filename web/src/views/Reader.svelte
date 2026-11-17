@@ -71,7 +71,6 @@
     focusStart = 0;
     showMatches();
     setSentences(sentences, { book: book.id, language: book.language || 'tr', breaks });
-    refreshCached();
     savePosition(true);
   }
 
@@ -131,12 +130,13 @@
   setHooks({
     onsentence: highlight,
     onerror: (message) => toast(message, 'error'),
+    groups: () => chapterAudio.groups,
+    loadEngine: ensureEngine,
+    onrendered: () => { audioRevision++; },
     onend: async () => {
       if (section < sectionCount - 1) {
         await load(section + 1, { continueReading: true });
-        // The next chapter may not be prepared: make sure the engine is there before reading on.
-        if (player.active && (await ensureEngine())) play(0);
-        else if (player.active) stop();
+        if (player.active) play(0);
       } else {
         stop();
         highlight(-1);
@@ -145,7 +145,8 @@
     },
   });
 
-  $effect(() => () => { stop(); });   // leaving the reader ends the reading session
+  let closed = false;
+  $effect(() => () => { closed = true; stop(); });   // leaving the reader ends the reading session
 
   function firstVisibleSentence() {
     const top = pageWrap.getBoundingClientRect().top;
@@ -157,58 +158,63 @@
 
   // ---- prepared (cached) audio
   let cachedCount = $state(0);
-
-  async function refreshCached() {
-    const list = sentences;
-    const count = list.length ? await call('tts_cached', book.id, list, app.ttsPrefs.speed, book.language || 'tr', [...breaks]) : 0;
-    if (list === sentences) cachedCount = typeof count === 'number' ? count : 0;
-  }
-
-  $effect(() => {
-    // A finished or advancing preparation of this book changes what is ready.
-    if (app.ttsPrepare?.book === book?.id || app.ttsPrepare === null) refreshCached();
+  let audioRevision = $state(0);
+  const preparing = $derived(Boolean(book && app.ttsPrepare?.book === book.id));
+  const chapterAudio = $derived.by(() => {
+    audioRevision; preparing; app.emotionBooks; app.ttsPrefs;
+    const args = [book?.id, sentences, app.ttsPrefs.speed, book?.language || 'tr', [...breaks]];
+    const groups = book && sentences.length ? call('tts_plan', ...args).then((result) => {
+      if (!Array.isArray(result?.groups)) throw new Error(result?.error || 'Hazır sesler okunamadı.');
+      return result.groups;
+    }) : Promise.resolve([]);
+    return { args, groups, voices: null };
   });
+
+  function readyCount(groups) {
+    return groups.reduce((sum, [start, end, ready]) => sum + (ready ? end - start + 1 : 0), 0);
+  }
 
   // F190: bu bolumun baska bir sesle (kayitli ses, motor, yerel/bulut) hazirlanmis sesi; Hazirla menusunde
   // listelenir, tiklayinca o sese gecilir (yeniden hazirlamaya gerek kalmaz).
   let otherVoices = $state([]);
   let otherSearching = $state(false);
-  let otherSearch = null;   // suren arama: oynatmadan once sonucu beklenir
-  function refreshOtherVoices(report = false) {
-    otherSearch = searchOtherVoices(report);
-    return otherSearch;
-  }
-  async function searchOtherVoices(report) {
-    const list = sentences;
+  function refreshOtherVoices(request, report = false) {
+    if (request.voices && !report) return request.voices;
     otherSearching = true;
-    const result = list.length && book
-      ? await call('tts_cached_voices', book.id, list, app.ttsPrefs.speed, book.language || 'tr', [...breaks], report).catch(() => [])
-      : [];
-    if (list !== sentences) return;
-    otherVoices = Array.isArray(result) ? result : [];
-    otherSearching = false;
+    const search = call('tts_cached_voices', ...request.args, report).catch(() => []).then((result) => {
+      const voices = Array.isArray(result) ? result : [];
+      if (request === chapterAudio && search === request.voices) {
+        otherVoices = voices;
+        otherSearching = false;
+      }
+      return voices;
+    });
+    request.voices = search;
+    return search;
   }
   $effect(() => {
-    sentences; app.ttsPrefs.voices; app.ttsPrefs.active_preset; app.ttsPrefs.drama3_tr_backend; app.ttsPrefs.speed;
-    if (app.ttsPrepare === null || app.ttsPrepare === undefined) untrack(refreshOtherVoices);
+    const request = chapterAudio;
+    cachedCount = 0;
+    otherVoices = [];
+    otherSearching = false;
+    request.groups.then((groups) => {
+      if (request !== chapterAudio) return;
+      cachedCount = readyCount(groups);
+      if (cachedCount < sentences.length && !preparing) refreshOtherVoices(request);
+    }).catch(() => {});
   });
 
   async function useVoice(item) {
     showPrepare = false;
     const result = await act('tts_use_voice', item.key, book.language || 'tr');
-    if (!result) return;
+    if (!result) return false;
     app.ttsPrefs = { ...app.ttsPrefs, ...result.tts };
     toast(`Ses değişti: ${item.label}`);
     await voiceChanged();
+    return true;
   }
 
-  // Plays from the cache when the whole chapter is prepared; otherwise starts (or reuses) the engine
-  // chosen for the book's language and waits until it is ready.
-  async function ensureEngine({ needEngine = false } = {}) {
-    if (!needEngine && sentences.length) {
-      await refreshCached();
-      if (cachedCount === sentences.length) return true;
-    }
+  async function ensureEngine() {
     app.tts = await call('tts_load', book.language || 'tr');
     while (app.tts.state === 'loading') await new Promise((r) => setTimeout(r, 200));
     if (app.tts.state === 'missing') {
@@ -230,8 +236,7 @@
     if (player.playing) { pause(); return; }
     if (player.active) { resume(); return; }
     if (!sentences.length) { toast('Bu bölümde okunacak metin yok.'); return; }
-    if (!(await offerPreparedVoice())) return;
-    if (!(await ensureEngine())) return;
+    if (!(await offerPreparedVoice()) || closed) return;
     setSpeed(app.ttsPrefs.speed);
     play(focus ? focusStart : firstVisibleSentence());
   }
@@ -239,21 +244,26 @@
   // F203: bolum baska bir sesle (kayitli ses, motor, yerel/bulut) secili sesten daha cok hazirlanmissa oynatmadan once
   // o ses onerilir; secili ses zaten en cok hazirlanan ise sorulmaz. false: vazgecildi.
   async function offerPreparedVoice() {
-    const list = sentences;
-    await Promise.all([refreshCached(), otherSearch]);
-    const best = otherVoices[0];
-    if (list !== sentences || !best || best.count <= cachedCount) return true;
+    const request = chapterAudio;
+    let count;
+    try { count = readyCount(await request.groups); }
+    catch (error) { toast(error.message, 'error'); return false; }
+    if (closed || request !== chapterAudio) return false;
+    if (count === sentences.length) return true;
+    const [best] = await refreshOtherVoices(request);
+    if (closed || request !== chapterAudio) return false;
+    if (!best || best.count <= count) return true;
     const choice = await choose({
       title: 'Hazırlanmış ses var',
       message: 'Bu bölümün sesi başka bir sesle daha çok hazırlanmış; o sesle hazır cümleler motor yüklenmeden okunur.',
       options: [
         { value: best.key, label: best.label, hint: `${best.count}/${best.total} cümle hazır` },
-        { value: '', label: 'Seçili sesle devam et', hint: `${cachedCount}/${sentences.length} cümle hazır` },
+        { value: '', label: 'Seçili sesle devam et', hint: `${count}/${sentences.length} cümle hazır` },
       ],
       ok: 'Oku',
     });
-    if (choice === null) return false;
-    if (choice) await useVoice(best);
+    if (choice === null || closed || request !== chapterAudio) return false;
+    if (choice) return useVoice(best);
     return true;
   }
 
@@ -275,8 +285,8 @@
     const index = player.active ? player.index : null;
     if (player.active) stop();
     refreshEmotions();
-    await refreshCached();
-    if (index === null || !(await ensureEngine())) return;
+    audioRevision++;
+    if (index === null) return;
     setSpeed(app.ttsPrefs.speed);
     play(index);
   }
@@ -311,7 +321,7 @@
       }
     }
     if (!list.length) { toast('Hazırlanacak metin yok.'); return; }
-    if (!(await ensureEngine({ needEngine: true }))) return;
+    if (!(await ensureEngine())) return;
     const result = await act('tts_prepare', book.id, list, app.ttsPrefs.speed, book.language || 'tr', ends);
     if (result?.started) app.ttsPrepare = { book: book.id, done: 0, total: result.total };
   }
@@ -345,14 +355,13 @@
   }
 
   async function readFrom(index) {
-    if (!player.active && !(await ensureEngine())) return;
     setSpeed(app.ttsPrefs.speed);
     replay(index);
   }
 
   async function redo(index) {
     if (player.active) pause();
-    if (!(await ensureEngine({ needEngine: true }))) return;
+    if (!(await ensureEngine())) return;
     redoing = index;
     markGroup(index, index, true);
     const list = sentences;
@@ -362,7 +371,7 @@
     if (!result || list !== sentences) return;
     toast(result.start === result.end ? `Cümle ${result.start + 1} yeniden seslendirildi.`
       : `Cümle ${result.start + 1}–${result.end + 1} yeniden seslendirildi.`, 'ok');
-    refreshCached();
+    audioRevision++;
     setSpeed(app.ttsPrefs.speed);
     replay(result.start);
   }
@@ -373,7 +382,7 @@
     const result = await act('tts_redo_undo', book.id, list, index, app.ttsPrefs.speed, book.language || 'tr', [...breaks]);
     if (!result || list !== sentences) return;
     toast('Önceki ses geri getirildi (bir daha seçince yeni sese döner).', 'ok');
-    if (!player.active && !(await ensureEngine())) return;
+    audioRevision++;
     setSpeed(app.ttsPrefs.speed);
     replay(result.start);
   }
@@ -448,7 +457,7 @@
         await voiceChanged();
         key = null;
       }
-      if (!(await ensureEngine({ needEngine: true }))) { await giveBack(); return; }
+      if (!(await ensureEngine())) { await giveBack(); return; }
     }
     const result = await act('tts_audiobook', book.title, book.author ?? '', chapters, app.ttsPrefs.speed, book.id,
       book.language || 'tr', fmt, true, key, video, restore);
@@ -463,7 +472,10 @@
     showExport = false;
     if (app.ttsExport) return;
     if (!sentences.length) { toast('Bu bölümde kaydedilecek metin yok.'); return; }
-    if (!(await ensureEngine())) return;
+    let groups;
+    try { groups = await chapterAudio.groups; }
+    catch (error) { toast(error.message, 'error'); return; }
+    if (readyCount(groups) < sentences.length && !(await ensureEngine())) return;
     const pauses = resolvePauses(app.ttsPrefs.pauses);
     const gaps = sentences.map((text, i) => pauseAfter(text, breaks.has(i), pauses, app.ttsPrefs.speed));
     const result = await act('tts_export', `${book.title} - ${sectionTitle}`, sentences, app.ttsPrefs.speed, book.id,
@@ -813,7 +825,7 @@
           <div class="prep">
             <button class="chip" class:ready={sentences.length && cachedCount === sentences.length}
               title="Sesi önceden üretip saklar; hazır bölümler motor yüklenmeden anında okunur"
-              disabled={Boolean(app.ttsPrepare)} onclick={() => { showPrepare = !showPrepare; if (showPrepare) refreshOtherVoices(true); }}>
+              disabled={Boolean(app.ttsPrepare)} onclick={() => { showPrepare = !showPrepare; if (showPrepare) refreshOtherVoices(chapterAudio, true); }}>
               <Icon name={sentences.length && cachedCount === sentences.length ? 'check' : 'headphones'} size={14} />
               {sentences.length && cachedCount === sentences.length ? 'Hazır' : cachedCount ? `Hazır ${cachedCount}/${sentences.length}` : 'Hazırla'}
               {#if otherVoices.length && cachedCount < sentences.length}<span class="badge" title="Bu bölüm başka seslerle de hazırlanmış">{otherVoices.length}</span>{/if}</button>
