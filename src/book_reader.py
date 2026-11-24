@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime
 import hashlib
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
 import json
 from pathlib import Path
@@ -25,6 +25,7 @@ import zipfile
 from book_core import atomic, read
 from epub_import import decode_document, local, target, toc_entries
 from epub_meta import book_info
+import languages
 
 LIBRARY_FILE = 'book_library.json'
 IMAGE_LIMIT = 8_000_000
@@ -43,6 +44,36 @@ VOID = {'br', 'hr', 'img'}
 DROP = {'script', 'style', 'head', 'title', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'select',
         'textarea', 'audio', 'video', 'canvas', 'noscript', 'template', 'math', 'link', 'meta'}
 ALIGN = re.compile(r'text-align\s*:\s*(center|right)', re.I)
+_SAMPLE_DROP = re.compile(r'<(?:head|script|style)\b[^>]*>.*?</(?:head|script|style)>', re.I | re.S)
+_SAMPLE_TAG = re.compile(r'<[^>]+>')
+LANGUAGE_SAMPLE_CHARS = 12000
+LANGUAGE_SAMPLE_SECTIONS = 6
+
+
+def _sample_text(archive, sections):
+    """F245: kitabin govdesinden dil tespiti icin hizli metin ornegi (kapak/kunyeye takilmamak icin bolumlere yayilir)."""
+    count = len(sections)
+    if count <= LANGUAGE_SAMPLE_SECTIONS:
+        order = list(range(count))
+    else:
+        picked = list(dict.fromkeys(int(count * share) for share in (0.15, 0.3, 0.45, 0.6, 0.75, 0.9)))
+        rest = sorted((i for i in range(count) if i not in picked), key=lambda i: -sections[i]['size'])
+        order = picked + rest
+    parts, total = [], 0
+    for index in order:
+        path = sections[index]['path']
+        try:
+            raw = decode_document(archive.read(path), path)
+        except (KeyError, OSError, UnicodeDecodeError):
+            continue
+        plain = ' '.join(unescape(_SAMPLE_TAG.sub(' ', _SAMPLE_DROP.sub(' ', raw))).split())
+        if not plain:
+            continue
+        parts.append(plain[:LANGUAGE_SAMPLE_CHARS - total])
+        total += len(parts[-1])
+        if total >= LANGUAGE_SAMPLE_CHARS:
+            break
+    return '\n'.join(parts)
 
 
 def _book_id(path):
@@ -86,6 +117,9 @@ class EpubBook:
                     self.sections.append({'path': path, 'size': archive.getinfo(path).file_size})
             if not self.sections:
                 raise ValueError('EPUB içinde okunabilir bölüm bulunamadı.')
+            # F245: bircok Turkce EPUB'da <dc:language> 'en' kalir; metinden dil acikca belli ise ona guvenilir.
+            declared = '' if self.language in ('und', 'mul', 'zxx') else self.language
+            self.language = languages.detect(_sample_text(archive, self.sections), fallback=declared)
             self.index = {section['path']: number for number, section in enumerate(self.sections)}
             try:
                 entries, _mode = toc_entries(archive, self.opf, manifest, package)

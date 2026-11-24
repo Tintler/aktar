@@ -187,5 +187,77 @@ class BridgeReadingTests(unittest.TestCase):
         opened.assert_called_once_with('https://example.com')
 
 
+def make_language_epub(path, declared, chapters):
+    lang = f'<dc:language>{declared}</dc:language>' if declared else ''
+    items = ''.join(f'<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>' for i in range(len(chapters)))
+    refs = ''.join(f'<itemref idref="c{i}"/>' for i in range(len(chapters)))
+    opf = (f'<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u">'
+           f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">x</dc:identifier>'
+           f'<dc:title>Book</dc:title>{lang}</metadata><manifest>{items}</manifest><spine>{refs}</spine></package>')
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
+        archive.writestr('META-INF/container.xml',
+                         '<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">'
+                         '<rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        archive.writestr('book.opf', opf)
+        for i, body in enumerate(chapters):
+            archive.writestr(f'c{i}.xhtml',
+                             f'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter</title></head><body><p>{body}</p></body></html>')
+
+
+class EpubLanguageTests(unittest.TestCase):
+    TURKISH = ('Bütün kitaplar eşittir; ama bazı kitaplar öbürlerinden daha eşittir. '
+               'Sağlığının bozukluğu yüzünden askere alınmamış, kapağı radyoya atmıştır. '
+               'Bu kitapta geçen bütün olaylar ve kişilerin hikâyesi baştan sona Türkçe anlatılır.')
+    ENGLISH = ('All animals are equal, but some animals are more equal than others. '
+               'The old boar stood in the barn and spoke to the animals about the rebellion '
+               'that was coming to free them from the tyranny of man and his cruel ways.')
+    GERMAN = ('Alle Tiere sind gleich, aber manche Tiere sind gleicher als andere. '
+              'Der alte Eber stand in der Scheune und sprach nicht nur von der Freiheit, '
+              'sondern auch davon, dass das Leben auf dem Hof sich bald ändern würde.')
+    SWEDISH = ('Alla djur är jämlika, men somliga djur är mer jämlika än andra. '
+               'Den gamla galten stod kvar på gården länge och talade lugnt om framtiden '
+               'med sina kamrater när natten föll över hela fältet vid skogen.')
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_turkish_book_mislabeled_as_english_is_detected_as_turkish(self):
+        epub = self.root / 'hayvan.epub'
+        make_language_epub(epub, 'en', [self.TURKISH])
+        self.assertEqual(EpubBook(epub).language, 'tr')
+
+    def test_turkish_body_wins_even_with_english_front_matter(self):
+        epub = self.root / 'mixed.epub'
+        chapters = ['Copyright 1945 by George Orwell. All rights reserved. Published in London.'] + [self.TURKISH] * 8
+        make_language_epub(epub, 'en-US', chapters)
+        self.assertEqual(EpubBook(epub).language, 'tr')
+
+    def test_english_and_german_books_detect_correctly(self):
+        en = self.root / 'en.epub'
+        make_language_epub(en, 'tr', [self.ENGLISH])
+        self.assertEqual(EpubBook(en).language, 'en')
+        de = self.root / 'de.epub'
+        make_language_epub(de, 'en', [self.GERMAN])
+        self.assertEqual(EpubBook(de).language, 'de')
+
+    def test_unlisted_language_and_short_text_keep_declared_tag(self):
+        sv = self.root / 'sv.epub'
+        make_language_epub(sv, 'sv', [self.SWEDISH])
+        self.assertEqual(EpubBook(sv).language, 'sv')
+        short = self.root / 'short.epub'
+        make_language_epub(short, 'en', ['Cover page.'])
+        self.assertEqual(EpubBook(short).language, 'en')
+
+    def test_undetermined_or_missing_tag_uses_detected_language(self):
+        und = self.root / 'und.epub'
+        make_language_epub(und, 'und', [self.TURKISH])
+        self.assertEqual(EpubBook(und).language, 'tr')
+
+
 if __name__ == '__main__':
     unittest.main()

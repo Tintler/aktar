@@ -157,5 +157,19 @@ class BookLanguageTests(unittest.TestCase):
             self.assertIn('English → Turkish', (book / '00-CONTEXT.md').read_text(encoding='utf-8'))
 
 
+class DetectLanguageTests(unittest.TestCase):
+    def test_detect_respects_fallback_for_short_or_unlisted_text(self):
+        self.assertEqual(languages.detect('Kısa metin.', fallback='en'), 'en')
+        swedish = ('Alla djur är jämlika, men somliga djur är mer jämlika än andra. '
+                   'Den gamla galten stod kvar på gården länge och talade lugnt om framtiden.')
+        self.assertEqual(languages.detect(swedish, fallback='sv'), 'sv')
+        turkish = ('Bütün kitaplar eşittir; ama bazı kitaplar öbürlerinden daha eşittir. '
+                   'Sağlığının bozukluğu yüzünden askere alınmamış ve uzun yıllar bu konuyu yazmıştır.')
+        self.assertEqual(languages.detect(turkish, fallback='en'), 'tr')
+        english = ('All animals are equal, but some animals are more equal than others. '
+                   'The old boar stood in the barn and spoke to the animals about the rebellion that was coming.')
+        self.assertEqual(languages.detect(english, fallback='tr'), 'en')
+
+
 if __name__ == '__main__':
     unittest.main()

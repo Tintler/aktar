@@ -7,6 +7,7 @@ icin istem bayt bayt aynidir; boylece eski kontrol noktalari ve imzalar gecerli 
 
 Kaynak dil 'auto' olabilir: model kaynak dili kendisi tanir, istemde "source-language" gecer.
 """
+from collections import Counter
 import re
 
 AUTO = 'auto'
@@ -65,6 +66,59 @@ TOC_TITLES = {
 
 # Kelimeleri bosluksuz yazilan yazi sistemleri: terim aramasi kelime siniri yerine alt dizeyle yapilir.
 _NO_SPACE_SCRIPT = re.compile(r'[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯฀-๿]')
+
+# Metinden dil tespiti (F153 PDF, F245 EPUB): Latin dilleri icin sik kelimeler, digerleri icin yazi sistemi.
+_DETECT_WORD = re.compile(r'[^\W\d_]+')
+_DETECT_STOPWORDS = {
+    'de': ('der', 'die', 'und', 'das', 'nicht', 'ist', 'ich', 'sie'),
+    'fr': ('le', 'les', 'et', 'est', 'une', 'pas', 'que', 'dans'),
+    'es': ('el', 'los', 'que', 'una', 'por', 'con', 'para', 'las'),
+    'it': ('il', 'che', 'non', 'una', 'per', 'della', 'sono', 'gli'),
+    'pt': ('não', 'uma', 'os', 'com', 'para', 'que', 'mais', 'das'),
+    'nl': ('het', 'een', 'niet', 'van', 'ik', 'zijn', 'dat', 'en'),
+    'pl': ('nie', 'się', 'jest', 'że', 'na', 'to', 'jak', 'ale'),
+}
+# (ilk, son kod noktasi, en az harf orani, dil)
+_DETECT_SCRIPTS = ((0x3040, 0x30FF, 0.05, 'ja'), (0xAC00, 0xD7AF, 0.2, 'ko'), (0x4E00, 0x9FFF, 0.2, 'zh'),
+                   (0x0400, 0x04FF, 0.3, 'ru'), (0x0600, 0x06FF, 0.3, 'ar'), (0x0370, 0x03FF, 0.3, 'el'),
+                   (0x0900, 0x097F, 0.3, 'hi'))
+MIN_DETECT_LETTERS = 120
+
+
+def detect(text, fallback=None):
+    """Metnin dili (LANGUAGES kodu): once yazi sistemi, sonra sik kelimeler.
+    `fallback` None ise belirsiz durumda 'tr'/'en' doner (PDF tarama); verilince yalnizca metin yeterince
+    uzun ve dil sinyali aciksa `fallback` yerine tespit edilen dil doner (EPUB'daki yanlis <dc:language>
+    etiketini duzeltirken listede olmayan Latin dillerini korur)."""
+    sample = str(text or '')[:200000]
+    letters = [char for char in sample[:50000] if char.isalpha()]
+    if fallback is not None and len(letters) < MIN_DETECT_LETTERS:
+        return fallback
+    for first, last, share, code in _DETECT_SCRIPTS:
+        if letters and sum(first <= ord(char) <= last for char in letters) / len(letters) >= share:
+            if code == 'ru' and any(char in sample for char in 'їєґ'):
+                return 'uk'
+            if code == 'ar' and sum(sample.count(char) for char in 'پچژگ') > len(letters) * 0.005:
+                return 'fa'
+            return code
+    lower = sample.lower()
+    tr_letters = sum(lower.count(ch) for ch in 'ğış') + sample.count('İ')
+    words = Counter(_DETECT_WORD.findall(lower))
+    tr_stops = sum(words[w] for w in ('ve', 'bir', 'bu', 'da', 'de', 'için'))
+    turkish = tr_letters / max(1, len(lower)) * 1000 + tr_stops
+    english = sum(words[w] for w in ('the', 'and', 'of', 'to', 'was', 'he'))
+    scores = {code: sum(words[w] for w in values) for code, values in _DETECT_STOPWORDS.items()}
+    best = max(scores, key=scores.get)
+    if scores[best] > max(turkish, english) * 1.5 and scores[best] >= 5:
+        return best
+    if fallback is None:
+        return 'tr' if turkish > english else 'en'
+    total_words = sum(words.values())
+    if turkish > english * 1.5 and (tr_letters >= 5 or tr_stops >= 5):
+        return 'tr'
+    if english > turkish * 1.5 and english >= 5 and english / max(1, total_words) >= 0.04:
+        return 'en'
+    return fallback
 
 
 def name(code):

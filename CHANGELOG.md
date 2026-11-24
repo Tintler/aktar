@@ -2,6 +2,12 @@
 
 Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/) düzenindedir: yeni özellik ikinci, yalnızca düzeltme üçüncü sayıyı artırır. Ayrıntılı geçmiş `git log` içindeki `F<numara>` commit'lerindedir.
 
+## 2.58.3 — 2026-11-24
+
+### Düzeltilen
+
+- **Türkçe EPUB'larda yanlış "İngilizce" dil algılaması:** İçindeki üst veride (`dc:language`) yanlışlıkla İngilizce (`en`) yazılı kalmış Türkçe EPUB'lar sesli okumada "Bu kitabın dili İngilizce; kurulu ses motorlarında bu dil için ses yok" hatasına düşüyor ve Drama 3 duygu etiketleri ("Duygulu" çipi) görünmüyordu. Okuyucu artık kitabın gerçek metninden de dili doğrulayarak bu tür yanlış üst verileri kendiliğinden düzeltir.
+
 ## 2.58.2 — 2026-11-17
 
 ### Düzeltilen
