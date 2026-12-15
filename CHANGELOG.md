@@ -2,6 +2,13 @@
 
 Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/) düzenindedir: yeni özellik ikinci, yalnızca düzeltme üçüncü sayıyı artırır. Ayrıntılı geçmiş `git log` içindeki `F<numara>` commit'lerindedir.
 
+## 2.59.0 — 2026-12-15
+
+### Eklenen
+
+- **PDF'den kitapta dil modeliyle OCR düzeltme:** Taranmış PDF'ler okunduktan sonra isteğe bağlı olarak etkin sohbet modeliyle OCR kaynaklı harf ve kelime bozulmaları (ör. `hem → herı`, `zamanın → zamanırı`, yanlış tırnak işaretleri) düzeltilebilir. Model metni baştan yazmaz, yalnızca kısa JSON yamaları önerir; her yama harf benzerliği ve uzunluk süzgecinden geçer, üsluba ve eski kelimelere dokunulmaz. Ham OCR çıktıları korunur, yamalar ayrı saklanır ve yarım kalırsa kaldığı sayfadan sürer. Hem dönüştürme penceresinden hem de Gözden Geçirme ekranından (tüm kitap veya tek sayfa için) çalıştırılıp geri alınabilir.
+- **Gömülü metni yoksay (görselden oku):** Kendi içinde bozuk OCR metin katmanı bulunan PDF'lerde, gömülü metni atlayıp sayfaları doğrudan görselden yeniden okuma seçeneği eklendi.
+
 ## 2.58.3 — 2026-11-24
 
 ### Düzeltilen

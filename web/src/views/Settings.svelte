@@ -528,6 +528,9 @@
               <div class="l">Tesseract dili<small>Dil kodları, ör. tur+eng.</small></div>
               <input class="field n" bind:value={cfg.tesseract_lang} placeholder="tur+eng" />
             </div>
+            <div class="fr">
+              <div class="l">OCR hata düzeltme<small>PDF'den kitap oluştururken isteğe bağlı "Dil modeliyle OCR hatalarını düzelt" seçeneği, Modeller sekmesindeki etkin sohbet modelini kullanır.</small></div>
+            </div>
           </section>
       </div>
 

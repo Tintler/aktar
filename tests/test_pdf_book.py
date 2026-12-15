@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 import pdf_book
+import pdf_proofread
 from book_reader import EpubBook
 from epub_import import prepare
 
@@ -255,6 +256,142 @@ class BridgePdfTests(unittest.TestCase):
         self.assertEqual((rebuilt['chapters'], rebuilt['book_id']), (['BÖLÜM 1', 'İkinci'], book_id))
         self.assertIn('sonra baktı', self.bridge.reader_section(book_id, 0)['html'])
         self.assertIn('error', self.bridge.pdf_page(str(pdf), 99))
+
+    def test_convert_with_proofread_and_review_actions(self):
+        from unittest import mock
+        pdf = scanned_pdf(self.root / 'Hata - Yazar.pdf', [(600, 850)] * 2)
+        work = pdf_book.work_dir(pdf)
+        (work / 'ocr').mkdir(parents=True, exist_ok=True)
+        (work / 'ocr' / '0001.txt').write_text(
+            'BÖLÜM 1\n\n*Olduğun yerde kal, za-\nmanırı kibar hitap tarzı ile konuştu.', encoding='utf-8')
+        (work / 'ocr' / '0002.txt').write_text(
+            'Soyguncu-\nnurn elinde herı de eski bir belge vardı.', encoding='utf-8')
+
+        def fake_chat(self_client, messages, **_kw):
+            text = messages[-1]['content']
+            if '=== SAYFA 1 ===' in text:
+                return ('```json\n['
+                        '{"page": 1, "wrong": "*Olduğun", "right": "“Olduğun"},'
+                        '{"page": 1, "wrong": "zamanırı", "right": "zamanın"},'
+                        '{"page": 2, "wrong": "Soyguncunurn", "right": "Soyguncunun"},'
+                        '{"page": 2, "wrong": "herı", "right": "hem"}'
+                        ']\n```')
+            return '[{"wrong": "herı", "right": "hem"}]'
+
+        with mock.patch('app_core.Client.chat', fake_chat), \
+             mock.patch('bridge_pdf.keep_loaded', lambda *a, **kw: []), \
+             mock.patch('bridge_pdf.unload_models', lambda *a, **kw: None):
+            self.assertTrue(self.bridge.pdf_convert(str(pdf), 'Hata', 'Yazar', 'reading', True, False)['started'])
+            self.assertTrue(self.done.wait(20))
+            done = [data for event, data in self.events if event == 'pdf_done'][-1]
+            self.assertNotIn('error', done)
+            self.assertEqual(done['proofread']['fixes'], 4)
+            book = EpubBook(done['epub'])
+            html = book.section_html(0)
+            self.assertIn('“Olduğun', html)
+            self.assertIn('zamanın', html)
+            self.assertIn('Soyguncunun', html)
+            self.assertIn('hem de', html)
+            # Ham OCR bozulmadi
+            self.assertIn('za-\nmanırı', pdf_book.ocr_text(work, 1))
+            # Tek sayfa geri alma ve yeniden duzeltme
+            p2 = self.bridge.pdf_revert_page(str(pdf), 2)
+            self.assertIn('herı', p2['text'])
+            self.assertEqual(p2['llm_patches'], [])
+            fixed = self.bridge.pdf_proofread_page(str(pdf), 2)
+            self.assertEqual(len(fixed['patches']), 1)
+            self.assertIn('hem', fixed['view']['text'])
+            # Tum LLM duzeltmelerini temizle
+            cleared = self.bridge.pdf_proofread_clear(str(pdf))
+            self.assertEqual(cleared['summary']['llm']['fixes'], 0)
+
+
+class ProofreadTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_validate_patch_accepts_ocr_and_rejects_rewrites(self):
+        # Gercek OCR hatalari gecer
+        for wrong, right in (
+            ('herı', 'hem'),
+            ('zamanırı', 'zamanın'),
+            ('Soyguncunurn', 'Soyguncunun'),
+            ('*Olduğun', '“Olduğun'),
+            ('kullanıları', 'kullanılan'),
+            ('birşey', 'bir şey'),
+            ('Saygideğer', 'Saygıdeğer'),
+        ):
+            self.assertIsNotNone(pdf_proofread.validate_patch(wrong, right), f'{wrong} -> {right}')
+        # Yeniden yazim, kesme isareti, alakasiz kelime, cok uzun yama reddedilir
+        for wrong, right in (
+            ("Kutsal Şehit'imiz", 'Kutsal Şehitimiz'),
+            ('kıkırdaktan', 'kıpırdak lokumdan'),
+            ('ev', 'ikametgah'),
+            ('zamanırı', 'zamanı o kibar hitap'),
+            ('bir iki üç dört beş altı', 'bir iki üç dört beş altı yedi'),
+            ('ayni', 'ayni'),
+            ('satır\nsonu', 'satır sonu'),
+        ):
+            self.assertIsNone(pdf_proofread.validate_patch(wrong, right), f'Should reject {wrong} -> {right}')
+
+    def test_apply_patches_handles_hyphenated_line_breaks(self):
+        raw = '*Olduğun yerde kal, za-\nmanırı kibar hitap tarzı.\nSoyguncu-\nnurn elinde belge vardı.'
+        patches = [
+            {'wrong': '*Olduğun', 'right': '“Olduğun'},
+            {'wrong': 'zamanırı', 'right': 'zamanın'},
+            {'wrong': 'Soyguncunurn', 'right': 'Soyguncunun'},
+        ]
+        updated, applied = pdf_proofread.apply_patches(raw, patches)
+        self.assertEqual(len(applied), 3)
+        self.assertEqual(updated, '“Olduğun yerde kal, zamanın kibar hitap tarzı.\nSoyguncunun elinde belge vardı.')
+
+    def test_parse_response_strips_think_and_fences(self):
+        raw = '<think>dusunce</think>\n```json\n[{"page": 2, "wrong": "herı", "right": "hem"}, {"page": 9, "wrong": "herı", "right": "hem"}]\n```'
+        parsed = pdf_proofread.parse_response(raw, valid_pages={1, 2})
+        self.assertEqual(parsed, {2: [{'wrong': 'herı', 'right': 'hem'}]})
+
+    def test_proofread_book_resumes_skips_edited_and_fixes_shifted_page(self):
+        work = self.root / 'kitap-pdf'
+        raw_pages = [
+            'Bu birinci sayfa herı de oldukça uzun bir Türkçe paragraftır.',
+            'İkinci sayfa elle düzenlenmiş kabul edilecek ve modele gitmeyecek.',
+            'Üçüncü sayfada Soyguncu-\nnurn kelimesi kırılmış durumda.',
+        ]
+        calls = []
+
+        def ask_cancel(system, user):
+            calls.append(user)
+            # Sayfa 3'teki hatayi bilerek page=1 diye dondur: tekil eslesme page=3'e tasimali
+            return '[{"page": 1, "wrong": "herı", "right": "hem"}, {"page": 1, "wrong": "Soyguncunurn", "right": "Soyguncunun"}]'
+
+        summary = pdf_proofread.proofread_book(raw_pages, work, 'tr', ask_cancel, model='test-model', skip_pages=[2])
+        self.assertEqual(summary['fixes'], 2)
+        self.assertEqual(summary['fixed_pages'], [1, 3])
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn('elle düzenlenmiş', calls[0])
+        # Ikinci cagrida tum sayfalar done oldugu icin modele hic gitmez
+        summary2 = pdf_proofread.proofread_book(raw_pages, work, 'tr', lambda *a: self.fail('should not call'),
+                                                model='test-model', skip_pages=[2])
+        self.assertEqual(summary2['fixes'], 2)
+
+    def test_ignore_text_layer_forces_visual_ocr(self):
+        from unittest import mock
+        pdf = scanned_pdf(self.root / 'Metinli.pdf', [(600, 850)])
+        work = self.root / 'Metinli-pdf'
+        called = []
+
+        def fake_read(png, prompt):
+            called.append(len(png))
+            return 'Görselden okunan temiz metin.'
+
+        long_layer = 'Bozuk gömülü metin katmanı ' * 20
+        with mock.patch('pdf_book._text_layer', return_value=long_layer):
+            self.assertTrue(pdf_book.has_text_layer(pdf))
+            texts = pdf_book.read_pages(pdf, work, fake_read, ignore_text_layer=True)
+        self.assertEqual(len(called), 1)
+        self.assertEqual(texts, ['Görselden okunan temiz metin.'])
 
 
 if __name__ == '__main__':

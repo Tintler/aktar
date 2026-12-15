@@ -34,6 +34,7 @@ export const app = $state({
   setup: false,               // F154: bilesen denetimi penceresi acik
   version: '',                // F155: uygulama surumu (src/version.py)
   pdfReview: null,            // gozden gecirme: {path, target, summary} (bridge_pdf.pdf_review)
+  pdfProofread: null,         // F246: gozden gecirmede calisan LLM OCR duzeltme {path, done, total, seq}
   settingsTab: 'models',      // Ayarlar sayfasinin acik kategorisi (ui.json 'settings_tab')
   // Sesli okuma (bridge_tts): motor durumu, kurulu motorlar, hazirlama/kayit ilerlemesi, tercihler (ui.json 'tts').
   tts: { state: 'idle', message: '', device: null, exporting: false },
@@ -385,6 +386,25 @@ export async function init() {
     job.result = { target: job.target, ...data };
     job.open = true;          // pencere kapatilmissa sonucla yeniden acilir
   });
+  on('pdf_proofread', (data) => {
+    if (data.finished) {
+      app.pdfProofread = null;
+      if (app.pdfReview && app.pdfReview.path === data.path && data.summary) {
+        app.pdfReview = { ...app.pdfReview, summary: data.summary, revision: (app.pdfReview.revision || 0) + 1 };
+      }
+      if (data.cancelled) {
+        toast('OCR düzeltme durduruldu; tamamlanan sayfalar saklandı.');
+      } else if (data.error) {
+        toast(data.error, 'error');
+      } else {
+        const fixes = data.proofread?.fixes ?? 0;
+        const pages = data.proofread?.fixed_pages?.length ?? 0;
+        toast(fixes ? `OCR düzeltme bitti: ${fixes} düzeltme (${pages} sayfa).` : 'OCR düzeltme bitti; yeni hata bulunmadı.', 'ok');
+      }
+      return;
+    }
+    app.pdfProofread = { path: data.path, done: data.done ?? 0, total: data.total ?? 0 };
+  });
   on('library', (state) => setLibrary(state));
   on('row', ({ row, meta }) => {
     const index = app.library.rows.findIndex((r) => r.key === row.key);
@@ -556,7 +576,8 @@ export async function openPdfImport(path = null, target = 'reading') {
   if (app.pdfImport?.running) { app.pdfImport.open = true; return; }
   const info = await act('pdf_info', path);
   if (!info) return;
-  app.pdfImport = { open: true, info, title: info.title, author: info.author, target, running: false, progress: null, result: null };
+  app.pdfImport = { open: true, info, title: info.title, author: info.author, target,
+                    proofread: false, ignoreTextLayer: false, running: false, progress: null, result: null };
 }
 
 export function closePdfImport() {

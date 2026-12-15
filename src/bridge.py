@@ -340,6 +340,7 @@ class Bridge(TranslateMixin, BookMixin, ReaderMixin, TtsMixin, CastMixin, Backup
             ({'id': 'library', 'label': 'Kütüphane hazırlığı', 'resume': False}, self._queue_running()),
             ({'id': 'recap', 'label': 'Kitap özeti', 'resume': True}, self._recap_running()),
             ({'id': 'cast', 'label': 'Karakter ataması', 'resume': True}, self._cast_running()),
+            ({'id': 'pdf_proofread', 'label': 'PDF OCR düzeltme', 'resume': True}, self._pdf_llm_running()),
         ) if running]
 
     def llm_jobs(self):
@@ -350,7 +351,7 @@ class Bridge(TranslateMixin, BookMixin, ReaderMixin, TtsMixin, CastMixin, Backup
         stopped = self._llm_job_list()
         actions = {'translate': self.cancel_translation, 'book': self.book_stop, 'emotions': self.tts_emotions_cancel,
                    'art': self.art_cancel, 'library': self.queue_stop, 'recap': self.reader_recap_cancel,
-                   'cast': self.tts_cast_cancel}
+                   'cast': self.tts_cast_cancel, 'pdf_proofread': self.pdf_cancel}
         for job in stopped:
             actions[job['id']]()
         if stopped:

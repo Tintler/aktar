@@ -11,7 +11,7 @@
   const percent = $derived(job.progress?.total ? Math.round((job.progress.done * 100) / job.progress.total) : 0);
 
   async function start() {
-    const result = await act('pdf_convert', info.path, job.title, job.author, job.target);
+    const result = await act('pdf_convert', info.path, job.title, job.author, job.target, Boolean(job.proofread), Boolean(job.ignoreTextLayer));
     if (result?.started) { job.running = true; job.progress = { stage: 'Başlıyor…', done: 0, total: info.pages }; }
   }
 </script>
@@ -24,7 +24,7 @@
     {#if job.result.error}
       <div class="err"><Icon name="alert" size={16} /><span class="selectable">{job.result.error}</span></div>
     {:else}
-      <div class="ok"><Icon name="check" size={16} />Kitap hazır: {job.result.chapters.length} bölüm · dil {job.result.language_label ?? job.result.language}</div>
+      <div class="ok"><Icon name="check" size={16} />Kitap hazır: {job.result.chapters.length} bölüm · dil {job.result.language_label ?? job.result.language}{#if job.result.proofread} · {job.result.proofread.fixes} OCR hatası düzeltildi{/if}</div>
       <div class="chapters">{#each job.result.chapters as title, i}<span>{i + 1}. {title}</span>{/each}</div>
       {#if job.result.warnings?.length}
         <div class="warn-box">
@@ -49,8 +49,26 @@
         <button class:on={job.target === 'books'} onclick={() => (job.target = 'books')}><Icon name="bookA" size={14} />Kitap Çevir'de aç</button>
       </div>
     </div>
+    <div class="opts">
+      <label class="chk">
+        <input type="checkbox" bind:checked={job.proofread} />
+        <div>
+          <b>Dil modeliyle OCR hatalarını düzelt</b>
+          <small>Okuma sonrası bozuk harf ve kelimeleri (ör. hem → herı) etkin sohbet modeliyle düzeltir; üsluba dokunmaz.{#if info.llm?.done} ({info.llm.done} sayfa daha önce düzeltilmiş, kaldığı yerden sürer.){/if}</small>
+        </div>
+      </label>
+      {#if info.has_text_layer}
+        <label class="chk">
+          <input type="checkbox" bind:checked={job.ignoreTextLayer} />
+          <div>
+            <b>Gömülü metni yoksay (görselden oku)</b>
+            <small>PDF'in kendi metin katmanı bozuksa sayfaları yeniden OCR ile okur.</small>
+          </div>
+        </label>
+      {/if}
+    </div>
     <p class="hint">Sayfalar <b>{info.engine}</b> ile okunur; motoru <button class="link" onclick={() => { closePdfImport(); openSettings('library'); }}>Ayarlar → Kütüphane ve belgeler</button>
-      bölümünden değiştirebilirsiniz. OCR modeli (ör. glm-ocr) daha doğru, Tesseract çok daha hızlıdır. Üst/alt bilgiler, sayfa numaraları ve bölünmüş kelimeler temizlenir;
+      bölümünden değiştirebilirsiniz. Üst/alt bilgiler, sayfa numaraları ve bölünmüş kelimeler temizlenir;
       bölümler kitabın içindekilerinden ya da bölüm başlıklarından bulunur.</p>
   {/if}
 
@@ -80,6 +98,11 @@
   .seg { display: flex; background: var(--surface); border-radius: 999px; padding: 3px; }
   .seg button { display: inline-flex; gap: 6px; align-items: center; padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--secondary); }
   .seg button.on { background: var(--surface-active); color: var(--text); }
+  .opts { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--surface); }
+  .chk { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+  .chk input { margin-top: 3px; accent-color: var(--accent); flex: none; }
+  .chk b { display: block; font-size: 13px; font-weight: 600; color: var(--text); }
+  .chk small { display: block; font-size: 12px; color: var(--dim); line-height: 1.45; margin-top: 2px; }
   .hint { color: var(--dim); font-size: 12px; line-height: 1.55; }
   .link { color: var(--accent); font-size: 12px; }
   .link:hover { text-decoration: underline; }

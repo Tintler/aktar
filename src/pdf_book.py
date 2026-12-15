@@ -29,6 +29,7 @@ from pathlib import Path
 
 import documents
 import languages
+import pdf_proofread
 
 WORK_SUFFIX = '-pdf'
 SPREAD_RATIO = 1.2          # genislik/yukseklik bundan buyukse cift sayfa taramasi
@@ -116,7 +117,31 @@ def _cache_names(index, parts):
     return [base + '.txt'] if parts == 1 else [base + letter + '.txt' for letter in 'ab'[:parts]]
 
 
-def read_pages(pdf, work, read, progress=None, cancelled=None, log=print):
+def has_text_layer(pdf):
+    """PDF'te metin katmani var mi (ortadaki ornek sayfalardan hizli kontrol)."""
+    document = documents.open_pdf(pdf)
+    try:
+        with documents._PDFIUM:
+            count = len(document)
+        if count <= 0:
+            return False
+        samples = sorted({min(count - 1, int(count * share)) for share in (0.15, 0.35, 0.55, 0.75)})
+        return any(len(' '.join(_text_layer(document, idx).split())) >= TEXT_LAYER_CHARS for idx in samples)
+    finally:
+        with documents._PDFIUM:
+            document.close()
+
+
+def clear_ocr(work):
+    """Onbellekteki ham OCR sayfa dosyalarini siler (gorselden yeniden okuma icin)."""
+    folder = Path(work) / 'ocr'
+    if not folder.is_dir():
+        return
+    for path in folder.glob('*.txt'):
+        path.unlink(missing_ok=True)
+
+
+def read_pages(pdf, work, read, progress=None, cancelled=None, log=print, ignore_text_layer=False):
     """Sayfa metinleri (liste, sayfa basina bir metin). `read(png, istem) -> metin` (library.vision_reader).
     Okunan her sayfa work/ocr altina yazilir; tekrar calistirmada okunmus sayfalar atlanir."""
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -166,10 +191,11 @@ def read_pages(pdf, work, read, progress=None, cancelled=None, log=print):
                 if progress:
                     progress(done, count)
                 continue
-            layer = _text_layer(document, index)
-            if len(' '.join(layer.split())) >= TEXT_LAYER_CHARS:
-                finish(index, [layer])
-                continue
+            if not ignore_text_layer:
+                layer = _text_layer(document, index)
+                if len(' '.join(layer.split())) >= TEXT_LAYER_CHARS:
+                    finish(index, [layer])
+                    continue
             # Sayfalar bu is parcaciginda cizilir (pdfium tek is parcacikli); okuma havuzda paralel.
             running[pool.submit(read_parts, page_images(document, index))] = (index, None)
             while len(running) >= workers * 2:
@@ -926,9 +952,20 @@ def edit_path(work, page):
 
 
 def page_text(work, page):
-    """Sayfanin gecerli metni: elle duzeltilmisse o, degilse OCR."""
+    """Sayfanin gecerli metni: elle duzeltilmisse o, yoksa LLM yamali OCR, yoksa ham OCR."""
     path = edit_path(work, page)
-    return _newlines(path.read_bytes().decode('utf-8')) if path.exists() else ocr_text(work, page)
+    if path.exists():
+        return _newlines(path.read_bytes().decode('utf-8'))
+    raw = ocr_text(work, page)
+    patches = pdf_proofread.page_patches(work, page)
+    if patches:
+        raw, _applied = pdf_proofread.apply_patches(raw, patches)
+    return raw
+
+
+def load_raw_texts(pdf, work):
+    """Ham OCR sayfa metinleri (elle ya da LLM duzeltmesi olmadan)."""
+    return [ocr_text(work, page) for page in range(1, page_count(pdf) + 1)]
 
 
 def load_texts(pdf, work):
@@ -943,6 +980,7 @@ def save_page(work, page, text):
 
 def revert_page(work, page):
     edit_path(work, page).unlink(missing_ok=True)
+    pdf_proofread.clear_store(work, page)
 
 
 def edited_pages(work):
@@ -1029,7 +1067,7 @@ def review(pdf, work, log=print, redetect=False):
     chapters = chapters_from(state['paragraphs'], state['book']['chapters'])
     return {'title': state['book']['title'], 'author': state['book']['author'], 'language': state['language'],
             'auto': state['book'].get('auto', False), 'pages': len(state['texts']), 'warnings': state['warnings'],
-            'edited': edited_pages(work),
+            'edited': edited_pages(work), 'llm': pdf_proofread.store_summary(work),
             'chapters': [{'title': c['title'], 'page': c['page'], 'ordinal': c['ordinal'], 'skip': c['skip'],
                           'level': c['level'], 'count': len(c['paragraphs']),
                           'first': (c['paragraphs'][0] if c['paragraphs'] else '')[:120]} for c in chapters]}
@@ -1066,8 +1104,9 @@ def page_view(pdf, work, page):
     book = load_book(work)
     paragraphs, _language, _warnings = clean_cached(texts, book.get('language'))
     on_page = [p['text'] for p in paragraphs if p['page'] == page and not p.get('note')]
+    patches = pdf_proofread.page_patches(work, page)
     return {'page': page, 'pages': len(texts), 'image': page_image(pdf, page), 'text': texts[page - 1],
-            'ocr': ocr_text(work, page), 'edited': edit_path(work, page).exists(),
+            'ocr': ocr_text(work, page), 'edited': edit_path(work, page).exists(), 'llm_patches': patches,
             'paragraphs': [{'ordinal': ordinal, 'text': text[:200]} for ordinal, text in enumerate(on_page)]}
 
 

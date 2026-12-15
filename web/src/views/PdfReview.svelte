@@ -5,19 +5,38 @@
   import Icon from '../lib/Icon.svelte';
   import { app, act, finishPdfReview, toast } from '../lib/state.svelte.js';
   import { confirm, prompt } from '../lib/confirm.svelte.js';
+  import { call } from '../lib/api.js';
 
-  const review = app.pdfReview;
-  let summary = $state(review.summary);
-  let chapters = $state(summary.chapters.map((c) => ({ ...c })));
-  let meta = $state({ title: summary.title, author: summary.author, language: summary.language });
+  const review = $derived(app.pdfReview);
+  let summary = $state(app.pdfReview.summary);
+  let chapters = $state(app.pdfReview.summary.chapters.map((c) => ({ ...c })));
+  let meta = $state({ title: app.pdfReview.summary.title, author: app.pdfReview.summary.author, language: app.pdfReview.summary.language });
   // F153: kitap dili listesi (ceviri dilleriyle ayni); liste gelene kadar mevcut dil gorunur.
-  let languageChoices = $state([{ code: summary.language, label: summary.language }]);
+  let languageChoices = $state([{ code: app.pdfReview.summary.language, label: app.pdfReview.summary.language }]);
   act('translation_languages').then((r) => { if (r) languageChoices = r.choices; });
   let saved = $state(snapshot());
   let view = $state(null);          // pdf_page sonucu
   let text = $state('');
   let busy = $state(false);
+  let pageBusy = $state(false);
   let pageInput = $state(1);
+  let seenRevision = $state(app.pdfReview.revision || 0);
+
+  const proofreadJob = $derived(app.pdfProofread?.path === review?.path ? app.pdfProofread : null);
+  const llm = $derived(summary.llm ?? { done: 0, fixes: 0, fixed_pages: [] });
+
+  $effect(() => {
+    const rev = review?.revision || 0;
+    if (rev !== seenRevision && review?.summary) {
+      seenRevision = rev;
+      summary = review.summary;
+      if (view && !textDirty) {
+        act('pdf_page', review.path, view.page).then((r) => {
+          if (r && view && r.page === view.page && !textDirty) { view = r; text = r.text; }
+        });
+      }
+    }
+  });
 
   function snapshot() {
     return JSON.stringify({ chapters: chapters.map(({ title, page, ordinal, skip, level }) => ({ title, page, ordinal, skip, level })), meta });
@@ -36,7 +55,7 @@
     text = result.text;
     pageInput = page;
   }
-  openPage(chapters[0]?.page ?? 1);
+  openPage(app.pdfReview.summary.chapters[0]?.page ?? 1);
 
   async function savePage() {
     const result = await act('pdf_save_page', review.path, view.page, text);
@@ -45,7 +64,51 @@
 
   async function revertPage() {
     const result = await act('pdf_revert_page', review.path, view.page);
-    if (result) { view = result; text = result.text; markEdited(result); }
+    if (result) {
+      view = result;
+      text = result.text;
+      markEdited(result);
+      if (summary.llm?.fixed_pages?.includes(result.page)) {
+        const refreshed = await act('pdf_review', review.path, false);
+        if (refreshed) summary = refreshed;
+      }
+    }
+  }
+
+  async function proofreadAll() {
+    if (textDirty) await savePage();
+    const res = await act('pdf_proofread', review.path);
+    if (res?.started) app.pdfProofread = { path: review.path, done: llm.done || 0, total: summary.pages };
+  }
+
+  async function proofreadOne() {
+    if (!view || pageBusy || proofreadJob) return;
+    if (textDirty) await savePage();
+    pageBusy = true;
+    const res = await act('pdf_proofread_page', review.path, view.page).finally(() => (pageBusy = false));
+    if (!res) return;
+    view = res.view;
+    text = res.view.text;
+    markEdited(res.view);
+    if (res.llm) summary = { ...summary, llm: res.llm };
+    const count = res.patches?.length ?? 0;
+    toast(count ? `${count} OCR hatası düzeltildi.` : 'Bu sayfada bariz OCR hatası bulunmadı.', count ? 'ok' : 'info');
+  }
+
+  async function clearProofread() {
+    const ok = await confirm({ title: 'Model düzeltmelerini sil',
+      message: 'Dil modeliyle yapılan tüm OCR düzeltmeleri kaldırılıp ham OCR metnine dönülsün mü? Elle yaptığınız düzeltmeler korunur.',
+      ok: 'Temizle', danger: true });
+    if (!ok) return;
+    busy = true;
+    const res = await act('pdf_proofread_clear', review.path, null).finally(() => (busy = false));
+    if (!res) return;
+    summary = res.summary;
+    if (view && !textDirty) {
+      const p = await act('pdf_page', review.path, view.page);
+      if (p) { view = p; text = p.text; }
+    }
+    toast('Model düzeltmeleri temizlendi.');
   }
 
   function markEdited(result) {
@@ -121,9 +184,20 @@
     </select>
     <span class="grow"></span>
     {#if dirty}<span class="unsaved">Kaydedilmemiş değişiklik</span>{/if}
-    <button class="btn" disabled={busy} onclick={redetect} title="Bölümleri yeniden otomatik bul"><Icon name="refresh" size={16} />Otomatik bölümle</button>
+    {#if proofreadJob}
+      <span class="llm-prog"><Icon name="loader" size={14} spin={true} />Düzeltiliyor {proofreadJob.done} / {proofreadJob.total}</span>
+      <button class="btn" onclick={() => call('pdf_cancel')}><Icon name="stop" size={15} />Durdur</button>
+    {:else}
+      <button class="btn" disabled={busy || pageBusy} onclick={proofreadAll} title="Etkin sohbet modeliyle tüm sayfalardaki OCR hatalarını düzelt (kaldığı yerden sürer)">
+        <Icon name="brain" size={15} />{llm.done > 0 && llm.done < summary.pages ? `Modelle sürdür (${llm.done}/${summary.pages})` : 'Modelle düzelt'}
+      </button>
+      {#if llm.fixes > 0}
+        <button class="btn ghost" disabled={busy || pageBusy} onclick={clearProofread} title="Dil modeliyle yapılan tüm düzeltmeleri kaldır">Model düzeltmesini sil</button>
+      {/if}
+    {/if}
+    <button class="btn" disabled={busy || Boolean(proofreadJob)} onclick={redetect} title="Bölümleri yeniden otomatik bul"><Icon name="refresh" size={16} />Otomatik bölümle</button>
     <button class="btn" disabled={busy || !dirty} onclick={saveStructure}><Icon name="check" size={16} />Kaydet</button>
-    <button class="btn primary" disabled={busy} onclick={build}><Icon name={busy ? 'loader' : 'book'} size={16} spin={busy} />
+    <button class="btn primary" disabled={busy || Boolean(proofreadJob)} onclick={build}><Icon name={busy ? 'loader' : 'book'} size={16} spin={busy} />
       {review.target === 'books' ? "Kitabı oluştur ve Kitap Çevir'de aç" : 'Kitabı oluştur ve oku'}</button>
   </div>
 
@@ -141,11 +215,12 @@
           </div>
         {/each}
       </div>
-      {#if warnings.length || summary.edited.length}
+      {#if warnings.length || summary.edited.length || llm.fixes > 0}
         <div class="head">Kontrol edilecek sayfalar <small>{warnings.length}</small></div>
         <div class="list warn-list">
           {#each warnings as w}<button class="w" onclick={() => openPage(w.page)}><b>{w.page}</b><span>{w.reason}</span></button>{/each}
-          {#if summary.edited.length}<div class="edited">Düzeltilen sayfalar: {summary.edited.join(', ')}</div>{/if}
+          {#if llm.fixes > 0}<div class="edited">Modelle düzeltilen: {llm.fixes} hata ({llm.fixed_pages.length} sayfa)</div>{/if}
+          {#if summary.edited.length}<div class="edited">Elle düzeltilen sayfalar: {summary.edited.join(', ')}</div>{/if}
         </div>
       {/if}
     </aside>
@@ -156,7 +231,7 @@
         <input class="field num" type="number" min="1" max={summary.pages} bind:value={pageInput} onchange={() => openPage(pageInput)} />
         <span class="dim">/ {summary.pages}</span>
         <button class="icon-btn sm" title="Sonraki sayfa" disabled={!view || view.page >= summary.pages} onclick={() => openPage(view.page + 1)}><Icon name="forward" size={15} /></button>
-        {#if view?.edited}<span class="badge warning">Düzeltildi</span>{/if}
+        {#if view?.edited}<span class="badge warning">Elle düzeltildi</span>{:else if view?.llm_patches?.length}<span class="badge accent">Modelle düzeltildi ({view.llm_patches.length})</span>{/if}
       </div>
       <div class="image">{#if view}<img src={view.image} alt="{view.page}. sayfa" />{/if}</div>
     </div>
@@ -165,9 +240,18 @@
       {#if view}
         <div class="head">Sayfa metni
           <span class="grow"></span>
-          {#if view.edited}<button class="btn sm ghost" onclick={revertPage} title="Düzeltmeyi sil, OCR metnine dön">OCR'a dön</button>{/if}
-          <button class="btn sm" disabled={!textDirty} onclick={savePage}>Sayfayı kaydet</button>
+          <button class="btn sm ghost" disabled={pageBusy || Boolean(proofreadJob)} onclick={proofreadOne} title="Bu sayfadaki OCR hatalarını etkin sohbet modeliyle düzelt">
+            <Icon name={pageBusy ? 'loader' : 'brain'} size={13} spin={pageBusy} />Bu sayfayı düzelt
+          </button>
+          {#if view.edited || view.llm_patches?.length}<button class="btn sm ghost" disabled={pageBusy || Boolean(proofreadJob)} onclick={revertPage} title="Düzeltmeleri sil, ham OCR metnine dön">OCR'a dön</button>{/if}
+          <button class="btn sm" disabled={!textDirty || pageBusy} onclick={savePage}>Sayfayı kaydet</button>
         </div>
+        {#if !view.edited && view.llm_patches?.length}
+          <div class="patches">
+            <b>Model düzeltmeleri:</b>
+            {#each view.llm_patches as p}<span class="patch"><s>{p.wrong}</s> → <span>{p.right}</span></span>{/each}
+          </div>
+        {/if}
         <textarea class="field text selectable" bind:value={text} spellcheck="false"></textarea>
         <div class="head">Bu sayfadaki paragraflar <small>bölüm başlatmak için</small></div>
         <div class="paras">
@@ -194,6 +278,13 @@
   .lang { width: 120px; }
   .grow { flex: 1; }
   .unsaved { color: var(--accent); font-size: 12px; font-weight: 600; }
+  .llm-prog { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--accent); }
+  .patches { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 12px 8px; padding: 7px 10px;
+    border-radius: 8px; background: var(--surface); font-size: 12px; color: var(--secondary); max-height: 76px; overflow: auto; }
+  .patches b { color: var(--text); font-weight: 600; }
+  .patch { padding: 1px 6px; border-radius: 6px; background: var(--window); border: 1px solid var(--outline); }
+  .patch s { color: var(--danger); text-decoration-thickness: 1.5px; }
+  .patch span { color: var(--ok); font-weight: 600; }
   .review { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr) minmax(0, 1fr); gap: 14px; padding: 0 32px 24px; }
   .card { min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
   .head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; font-weight: 700; font-size: 13px; }
