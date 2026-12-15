@@ -218,7 +218,21 @@ SOFT_HYPHEN = re.compile(r'(?<![\w-])([^\W\d_]+)-([^\W\d_]+)(?![\w-])')
 WORD = re.compile(r'[^\W\d_]+')
 NON_LATIN = re.compile(r'[Ͱ-ϿЀ-ӿ֐-ۿ぀-ヿ㐀-鿿가-힯]')
 HEADER_LIMIT = 80           # ust/alt bilgi sayilacak paragrafin en fazla uzunlugu
-FOOTNOTE = re.compile(r'^(?:[*°†‡]+|[¹²³⁴⁵⁶⁷⁸⁹]+)\s*[^\W\d_]')   # sayfa sonu dipnotu
+FOOTNOTE = re.compile(r'^(?:[*°†‡•·]+|[¹²³⁴⁵⁶⁷⁸⁹]+)\s*(?:[-–—]\s*)?[^\W\d_]')   # sayfa sonu dipnotu (baslangic)
+FOOTNOTE_TAG = re.compile(
+    r'(?:[-–—]\s*(?:ç\.?n\.?|y\.?h\.?n\.?|e\.?n\.?|y\.?n\.?|ed\.?|çev\.?|haz\.?)'
+    r'|\(\s*(?:ç\.?n\.?|y\.?h\.?n\.?|e\.?n\.?|y\.?n\.?|ed\.?)\s*\))\s*\.?$',
+    re.I,
+)
+FOOTNOTE_MAX_CHARS = 700
+
+
+def is_footnote(text):
+    """Sayfa sonu dipnotu mu: basta dipnot isareti (*, *, ¹, ...) ya da sonda cevirmen/editor imzasi (-çn, -yhn ...)."""
+    text = str(text or '').strip()
+    if not text:
+        return False
+    return bool(FOOTNOTE.match(text)) or (len(text) <= FOOTNOTE_MAX_CHARS and bool(FOOTNOTE_TAG.search(text)))
 
 
 STOPWORDS = languages._DETECT_STOPWORDS
@@ -246,7 +260,10 @@ def _blocks(text):
         typical = lengths[len(lengths) * 3 // 4] if len(lines) >= 3 else 0
         paragraph = lines[0]
         for previous, line in zip(lines, lines[1:]):
-            if typical and len(previous) < typical * 0.8 and previous.endswith(TERMINAL):
+            if FOOTNOTE.match(line):
+                result.append(re.sub(r'\s+', ' ', paragraph))
+                paragraph = line
+            elif typical and len(previous) < typical * 0.8 and previous.endswith(TERMINAL):
                 result.append(re.sub(r'\s+', ' ', paragraph))
                 paragraph = line
             elif paragraph.endswith('-') and LOWER_START.match(line):
@@ -394,8 +411,8 @@ def clean_pages(texts, language=None):
     vocabulary = _vocabulary(pages)
     notes = []
     for number, page in enumerate(pages, 1):
-        # Sayfa sonundaki dipnotlar ('* Hristiyanlarin ... -çn') akistan ayrilir; bolum sonunda toplanir.
-        while page and FOOTNOTE.match(page[-1]) and len(page) > 1:
+        # Sayfa sonundaki dipnotlar ('* Hristiyanlarin ... -çn' ya da yildizi dusmus '... -çn') akistan ayrilir; bolum sonunda toplanir.
+        while page and is_footnote(page[-1]) and len(page) > 1:
             notes.append({'text': page.pop(), 'page': number, 'note': True})
         for index, text in enumerate(page):
             previous = next((p for p in reversed(paragraphs) if not p.get('note')), None)

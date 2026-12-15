@@ -2,6 +2,17 @@
 
 Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/) düzenindedir: yeni özellik ikinci, yalnızca düzeltme üçüncü sayıyı artırır. Ayrıntılı geçmiş `git log` içindeki `F<numara>` commit'lerindedir.
 
+## 2.59.1 — 2026-12-15
+
+### Düzeltilen
+
+- **PDF dipnotlarının ana metne karışması:** Sayfa altındaki dipnotun başındaki küçük yıldızı OCR atladığında (`... -çn`, `... -yhn`) ya da yıldızdan sonra tire bulunduğunda (`* — ...`) dipnot ayrılamıyor ve sonraki sayfanın ilk satırı dipnotun ucuna ekleniyordu. Artık sonundaki çevirmen/editör imzalarından (`-çn`, `-yhn`, `-e.n.`, `-ed.`, `(ç.n.)` vb.) da dipnot tanınıp bölüm sonuna alınır ve sayfalar arası paragraf kesintisiz birleşir.
+- **OCR düzeltmede JSON kurtarma ve dipnot koruması:** Modelin döndürdüğü JSON dizisinde tek bir bozuk satır varsa artık tüm yığın çöpe atılmaz, sağlam düzeltmeler tek tek kurtarılır; ayrıca `-çn` / `-yhn` gibi dipnot kısaltmalarına dokunulmaz.
+
+### Eklenen
+
+- **PDF'den kitap penceresinde ve Gözden Geçirme'de model seçimi:** "Dil modeliyle OCR hatalarını düzelt" işaretlendiğinde doğrudan pencere içinden (ve Gözden Geçirme ekranından) istenen model seçilebilir; boş bırakılırsa etkin sohbet modeli kullanılır.
+
 ## 2.59.0 — 2026-12-15
 
 ### Eklenen

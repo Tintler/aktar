@@ -44,6 +44,7 @@ _OCR_CHARS = str.maketrans({
     '“': '"', '”': '"', '‘': "'", '’': "'", '«': '"', '»': '"', '*': '"',
 })
 _APOSTROPHE = re.compile(r"['’`´]")
+_FOOTNOTE_TAG = re.compile(r'(?:^|[\s(])[-–—]?\s*(?:ç\.?n\.?|y\.?h\.?n\.?|e\.?n\.?|y\.?n\.?|ed\.?|çev\.?|haz\.?)(?:[\s).]|$)', re.I)
 _LETTERS = re.compile(r'[^\W\d_]')
 _HYPHEN_SPLIT = re.compile(r'(\w+)-\s*\n\s*(\w+)')
 _PAGE_MARKER = re.compile(r'^=== SAYFA (\d+) ===$', re.M)
@@ -86,6 +87,8 @@ def validate_patch(wrong, right):
     if abs(len(right) - len(wrong)) > max(3, int(len(wrong) * 0.35)):
         return None
     if _only_apostrophe_diff(wrong, right):
+        return None
+    if _FOOTNOTE_TAG.search(wrong):
         return None
     # Dogrudan ya da OCR goruntu benzerligiyle yakin olmali; baska kelimeye cevirmeyi reddet.
     raw_ratio = SequenceMatcher(None, wrong.casefold(), right.casefold()).ratio()
@@ -149,10 +152,13 @@ def system_prompt(language='tr', multi_page=True):
                      '("page": N) yaz. ' if multi_page else '')
         return (
             'Sen bir Türkçe kitap OCR düzelticisisin. Verilen metin taranmış bir Türkçe kitaptan OCR ile okunmuştur. '
-            'Yalnızca KESİN OCR/tarama hatalarını bul: bozuk harfler (ör. "herı" -> "hem", "zamanırı" -> "zamanın", '
-            '"kullanıları" -> "kullanılan", "Soyguncunurn" -> "Soyguncunun"), yanlış tırnak/işaret '
-            '(ör. "*Olduğun" -> "“Olduğun"), kopmuş ya da yapışmış kelimeler ve açık Türkçe harf (ı/i, ş/s, ğ/g, ç/c, ö/o, ü/u) bozulmaları. '
-            'Üsluba, eski kelimelere, özel isimlere, kesme işaretlerine, çeviri tercihlerine veya geçerli kelimelere DOKUNMA. '
+            'Metni kelime kelime tara ve YALNIZCA KESİN OCR/tarama hatalarını eksiksiz listele: bozuk harf ve heceler '
+            '(ör. "herı" -> "hem", "clindeki" -> "elindeki", "getirccck" -> "getirecek", "oları" -> "olan", '
+            '"zamanırı" -> "zamanın", "Soyguncunurn" -> "Soyguncunun"), yanlış tırnak/ünlem işaretleri '
+            '(ör. "*Olduğun" -> "“Olduğun", "orucu! sırasında" -> "orucu sırasında"), kopmuş ya da yapışmış kelimeler '
+            've açık Türkçe harf (ı/i, ş/s, ğ/g, ç/c, ö/o, ü/u) bozulmaları. '
+            'Üsluba, eski kelimelere, özel isimlere, kesme işaretlerine, dipnot işaret ve kısaltmalarına, '
+            'çeviri tercihlerine veya geçerli kelimelere DOKUNMA. '
             + page_rule
             + 'Yanıtı YALNIZCA geçerli bir JSON dizisi olarak ver: '
             + ('[{"page": 10, "wrong": "hatalı parça", "right": "doğru hali"}]. '
@@ -193,7 +199,15 @@ def parse_response(raw, default_page=None, valid_pages=None):
     try:
         items = json.loads(text)
     except ValueError:
-        return {}
+        # Tek bir bozuk JSON ogesi tum yigini cope atmasin: saglam {...} nesnelerini tek tek kurtar.
+        items = []
+        for match in re.finditer(r'\{[^{}]*\}', text):
+            try:
+                obj = json.loads(match.group(0))
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                items.append(obj)
     if not isinstance(items, list):
         return {}
     by_page = {}

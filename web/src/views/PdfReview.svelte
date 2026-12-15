@@ -3,6 +3,7 @@
   // sagda sayfa metni (duzeltme) ve sayfadaki paragraflar ('Burada bolum baslat'). Bolumler kitap.json'a,
   // sayfa duzeltmeleri <PDF>-pdf/duzeltme altina yazilir; OCR ciktisi bozulmaz. Bitince kitap yeniden yazilir.
   import Icon from '../lib/Icon.svelte';
+  import ModelPicker from '../components/ModelPicker.svelte';
   import { app, act, finishPdfReview, toast } from '../lib/state.svelte.js';
   import { confirm, prompt } from '../lib/confirm.svelte.js';
   import { call } from '../lib/api.js';
@@ -21,9 +22,16 @@
   let pageBusy = $state(false);
   let pageInput = $state(1);
   let seenRevision = $state(app.pdfReview.revision || 0);
+  let proofreadModel = $state(app.pdfReview.summary.llm?.model || '');
 
   const proofreadJob = $derived(app.pdfProofread?.path === review?.path ? app.pdfProofread : null);
   const llm = $derived(summary.llm ?? { done: 0, fixes: 0, fixed_pages: [] });
+  const chatNames = $derived((app.models.names ?? [])
+    .filter((n) => !n.toLowerCase().includes('embed'))
+    .sort((a, b) => a.localeCompare(b)));
+  const modelOptions = $derived(proofreadModel && !chatNames.includes(proofreadModel)
+    ? [proofreadModel, ...chatNames] : chatNames);
+  if (!(app.models.names ?? []).length && app.models.state !== 'probing') call('refresh_models');
 
   $effect(() => {
     const rev = review?.revision || 0;
@@ -77,7 +85,7 @@
 
   async function proofreadAll() {
     if (textDirty) await savePage();
-    const res = await act('pdf_proofread', review.path);
+    const res = await act('pdf_proofread', review.path, proofreadModel || '');
     if (res?.started) app.pdfProofread = { path: review.path, done: llm.done || 0, total: summary.pages };
   }
 
@@ -85,7 +93,7 @@
     if (!view || pageBusy || proofreadJob) return;
     if (textDirty) await savePage();
     pageBusy = true;
-    const res = await act('pdf_proofread_page', review.path, view.page).finally(() => (pageBusy = false));
+    const res = await act('pdf_proofread_page', review.path, view.page, proofreadModel || '').finally(() => (pageBusy = false));
     if (!res) return;
     view = res.view;
     text = res.view.text;
@@ -188,7 +196,10 @@
       <span class="llm-prog"><Icon name="loader" size={14} spin={true} />Düzeltiliyor {proofreadJob.done} / {proofreadJob.total}</span>
       <button class="btn" onclick={() => call('pdf_cancel')}><Icon name="stop" size={15} />Durdur</button>
     {:else}
-      <button class="btn" disabled={busy || pageBusy} onclick={proofreadAll} title="Etkin sohbet modeliyle tüm sayfalardaki OCR hatalarını düzelt (kaldığı yerden sürer)">
+      <div class="llm-pick" title="OCR düzeltme modeli">
+        <ModelPicker bind:value={proofreadModel} options={modelOptions} empty="(etkin sohbet modeli)" disabled={busy || pageBusy} />
+      </div>
+      <button class="btn" disabled={busy || pageBusy} onclick={proofreadAll} title="Seçili dil modeliyle tüm sayfalardaki OCR hatalarını düzelt (kaldığı yerden sürer)">
         <Icon name="brain" size={15} />{llm.done > 0 && llm.done < summary.pages ? `Modelle sürdür (${llm.done}/${summary.pages})` : 'Modelle düzelt'}
       </button>
       {#if llm.fixes > 0}
@@ -278,6 +289,7 @@
   .lang { width: 120px; }
   .grow { flex: 1; }
   .unsaved { color: var(--accent); font-size: 12px; font-weight: 600; }
+  .llm-pick { width: 210px; flex: none; }
   .llm-prog { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--accent); }
   .patches { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 12px 8px; padding: 7px 10px;
     border-radius: 8px; background: var(--surface); font-size: 12px; color: var(--secondary); max-height: 76px; overflow: auto; }

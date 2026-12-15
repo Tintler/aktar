@@ -39,13 +39,16 @@ class PdfMixin:
             engines.stop_worker()
             engines._set('idle', '')
 
-    def _pdf_run_proofread(self, pdf, work, language, stop, progress):
-        cfg = load_config()
+    def _pdf_run_proofread(self, pdf, work, language, stop, progress, model=''):
+        cfg = dict(load_config())
+        chosen = str(model or '').strip() or str(cfg.get('model') or '').strip()
+        if chosen:
+            cfg['model'] = chosen
         self._pdf_stop_tts_if_local(cfg)
         client = Client(cfg, log=self._log)
         loaded = []
         try:
-            loaded = keep_loaded(client, [cfg.get('model')], self._log)
+            loaded = keep_loaded(client, [chosen], self._log)
             raw_pages = pdf_book.load_raw_texts(pdf, work)
             skip = pdf_book.edited_pages(work)
 
@@ -53,7 +56,7 @@ class PdfMixin:
                 return client.chat([{'role': 'system', 'content': system}, {'role': 'user', 'content': user}],
                                    temperature=0, max_tokens=1500)
 
-            return pdf_proofread.proofread_book(raw_pages, work, language, ask, model=str(cfg.get('model') or ''),
+            return pdf_proofread.proofread_book(raw_pages, work, language, ask, model=chosen,
                                                 skip_pages=skip, progress=progress,
                                                 cancelled=stop.is_set if stop else None, log=self._log)
         finally:
@@ -85,7 +88,8 @@ class PdfMixin:
                 'has_text_layer': has_text_layer, 'llm': llm, 'model': str(cfg.get('model') or ''),
                 'running': self._pdf_running()}
 
-    def pdf_convert(self, path, title='', author='', target='reading', proofread=False, ignore_text_layer=False):
+    def pdf_convert(self, path, title='', author='', target='reading', proofread=False,
+                    ignore_text_layer=False, proofread_model=''):
         """Arka planda: sayfalari okur, istege bagli LLM ile OCR hatalarini duzeltir, EPUB yazar.
         Ilerleme 'pdf_progress', sonuc 'pdf_done' olayiyla gelir.
         target: 'reading' (Okuma'ya eklenir) ya da 'books' (Kitap Cevir'de acilir)."""
@@ -128,6 +132,7 @@ class PdfMixin:
                     llm_summary = self._pdf_run_proofread(
                         pdf, folder, book_lang, stop,
                         lambda done, total: emit('Dil modeliyle düzeltiliyor', done, total),
+                        model=proofread_model,
                     )
                     self._pdf_uses_llm = False
                 emit('Kitap oluşturuluyor…')
@@ -222,7 +227,7 @@ class PdfMixin:
             return result
         return self._pdf_call(run)
 
-    def pdf_proofread(self, path):
+    def pdf_proofread(self, path, model=''):
         """Gozden gecirmeden tum kitabi dil modeliyle duzeltir (kaldigi yerden surer).
         Olay: 'pdf_proofread' ({path, done, total} / {path, finished, summary, proofread})."""
         if self._pdf_running():
@@ -244,6 +249,7 @@ class PdfMixin:
                 summary_llm = self._pdf_run_proofread(
                     pdf, work, language, stop,
                     lambda done, total: self._emit('pdf_proofread', {'path': str(pdf), 'done': done, 'total': total}),
+                    model=model,
                 )
                 review_data = dict(pdf_book.review(pdf, work, self._log), path=str(pdf), name=pdf.name)
                 self._emit('pdf_proofread', {'path': str(pdf), 'finished': True,
@@ -263,7 +269,7 @@ class PdfMixin:
         self._pdf_job.start()
         return {'started': True}
 
-    def pdf_proofread_page(self, path, page):
+    def pdf_proofread_page(self, path, page, model=''):
         """Tek sayfa icin dil modeliyle OCR duzeltmesi; guncel sayfa gorunumunu dondurur."""
         if self._pdf_running():
             return {'error': 'PDF işlemi sürerken tek sayfa düzeltilemez.'}
@@ -272,12 +278,15 @@ class PdfMixin:
             pdf, work = self._pdf_work(path)
             number = int(page)
             book = pdf_book.load_book(work)
-            cfg = load_config()
+            cfg = dict(load_config())
+            chosen = str(model or '').strip() or str(cfg.get('model') or '').strip()
+            if chosen:
+                cfg['model'] = chosen
             self._pdf_stop_tts_if_local(cfg)
             client = Client(cfg, log=self._log)
             loaded = []
             try:
-                loaded = keep_loaded(client, [cfg.get('model')], self._log)
+                loaded = keep_loaded(client, [chosen], self._log)
                 edited = pdf_book.edit_path(work, number).exists()
                 texts = pdf_book.load_texts(pdf, work) if edited else pdf_book.load_raw_texts(pdf, work)
                 language = book.get('language') or pdf_book.detect_language('\n'.join(texts))
@@ -287,16 +296,14 @@ class PdfMixin:
                                        temperature=0, max_tokens=1500)
 
                 if edited:
-                    patches = pdf_proofread.proofread_page(texts, number, language, ask, work=None,
-                                                           model=str(cfg.get('model') or ''))
+                    patches = pdf_proofread.proofread_page(texts, number, language, ask, work=None, model=chosen)
                     if patches:
                         updated, applied = pdf_proofread.apply_patches(texts[number - 1], patches)
                         if applied:
                             pdf_book.save_page(work, number, updated)
                         patches = applied
                 else:
-                    patches = pdf_proofread.proofread_page(texts, number, language, ask, work=work,
-                                                           model=str(cfg.get('model') or ''))
+                    patches = pdf_proofread.proofread_page(texts, number, language, ask, work=work, model=chosen)
             finally:
                 if loaded:
                     unload_models(client, loaded)

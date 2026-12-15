@@ -529,7 +529,7 @@
               <input class="field n" bind:value={cfg.tesseract_lang} placeholder="tur+eng" />
             </div>
             <div class="fr">
-              <div class="l">OCR hata düzeltme<small>PDF'den kitap oluştururken isteğe bağlı "Dil modeliyle OCR hatalarını düzelt" seçeneği, Modeller sekmesindeki etkin sohbet modelini kullanır.</small></div>
+              <div class="l">OCR hata düzeltme<small>PDF'den kitap penceresinde "Dil modeliyle OCR hatalarını düzelt" açıldığında varsayılan olarak Modeller sekmesindeki etkin sohbet modeli kullanılır; istenirse oradan başka bir model seçilebilir.</small></div>
             </div>
           </section>
       </div>

@@ -70,6 +70,24 @@ class CleaningTests(unittest.TestCase):
         _paragraphs, _language, warnings = pdf_book.clean_pages(['Hello there.', '', '“他’s listed,” he said.'], 'en')
         self.assertEqual([w['page'] for w in warnings], [2, 3])
 
+    def test_starless_translator_footnote_splits_and_joins_across_pages(self):
+        pages = [
+            "Francis Kardeş ucubelerin hamisi Tepegöz Aziz Raul'a\n\n"
+            "Hıristiyanların Paskalyadan önce tuttukları kırk günlük perhiz. -çn",
+            "da mutsuz tebaasından onu koruması için aceleyle bir dua göndermeyi ihmal etmedi.\n\n"
+            "* — Şehvet ruhundan, / Tanrım, esirge bizi. -yhn",
+        ]
+        paragraphs, _lang, _warnings = pdf_book.clean_pages(pages, 'tr')
+        body = [p['text'] for p in paragraphs if not p.get('note')]
+        notes = [p['text'] for p in paragraphs if p.get('note')]
+        self.assertEqual(body, [
+            "Francis Kardeş ucubelerin hamisi Tepegöz Aziz Raul'a da mutsuz tebaasından onu koruması için aceleyle bir dua göndermeyi ihmal etmedi."
+        ])
+        self.assertEqual(notes, [
+            'Hıristiyanların Paskalyadan önce tuttukları kırk günlük perhiz. -çn',
+            '* — Şehvet ruhundan, / Tanrım, esirge bizi. -yhn',
+        ])
+
 
 class ChapterTests(unittest.TestCase):
     def paragraphs(self, pages):
@@ -278,11 +296,19 @@ class BridgePdfTests(unittest.TestCase):
                         ']\n```')
             return '[{"wrong": "herı", "right": "hem"}]'
 
+        seen_models = []
+
+        def fake_keep(client_obj, names, *_a, **_kw):
+            seen_models.extend(names)
+            return []
+
         with mock.patch('app_core.Client.chat', fake_chat), \
-             mock.patch('bridge_pdf.keep_loaded', lambda *a, **kw: []), \
+             mock.patch('bridge_pdf.keep_loaded', fake_keep), \
              mock.patch('bridge_pdf.unload_models', lambda *a, **kw: None):
-            self.assertTrue(self.bridge.pdf_convert(str(pdf), 'Hata', 'Yazar', 'reading', True, False)['started'])
+            self.assertTrue(self.bridge.pdf_convert(
+                str(pdf), 'Hata', 'Yazar', 'reading', True, False, 'gemma-4-26b-a4b-it-qat@q4_k_xl')['started'])
             self.assertTrue(self.done.wait(20))
+            self.assertIn('gemma-4-26b-a4b-it-qat@q4_k_xl', seen_models)
             done = [data for event, data in self.events if event == 'pdf_done'][-1]
             self.assertNotIn('error', done)
             self.assertEqual(done['proofread']['fixes'], 4)
@@ -324,9 +350,12 @@ class ProofreadTests(unittest.TestCase):
             ('Saygideğer', 'Saygıdeğer'),
         ):
             self.assertIsNotNone(pdf_proofread.validate_patch(wrong, right), f'{wrong} -> {right}')
-        # Yeniden yazim, kesme isareti, alakasiz kelime, cok uzun yama reddedilir
+        # Yeniden yazim, kesme isareti, dipnot etiketi, alakasiz kelime, cok uzun yama reddedilir
         for wrong, right in (
             ("Kutsal Şehit'imiz", 'Kutsal Şehitimiz'),
+            ('-çn', '-den'),
+            ('-yhn', '-yön'),
+            ('perhiz. -çn', 'perhiz. -den'),
             ('kıkırdaktan', 'kıpırdak lokumdan'),
             ('ev', 'ikametgah'),
             ('zamanırı', 'zamanı o kibar hitap'),
@@ -351,6 +380,19 @@ class ProofreadTests(unittest.TestCase):
         raw = '<think>dusunce</think>\n```json\n[{"page": 2, "wrong": "herı", "right": "hem"}, {"page": 9, "wrong": "herı", "right": "hem"}]\n```'
         parsed = pdf_proofread.parse_response(raw, valid_pages={1, 2})
         self.assertEqual(parsed, {2: [{'wrong': 'herı', 'right': 'hem'}]})
+
+    def test_parse_response_recovers_valid_items_around_malformed_json(self):
+        raw = ('```json\n[\n'
+               '  {"page": 2, "wrong": "orucu! sırasında", "right": "orucu sırasında"},\n'
+               '  {"page": 2, "-çn", "right": ""},\n'
+               '  {"page": 3, "wrong": "clindeki", "right": "elindeki"},\n'
+               '  {"page": 3, "wrong": "getirccck", "right": "getirecek"}\n'
+               ']\n```')
+        parsed = pdf_proofread.parse_response(raw, valid_pages={1, 2, 3})
+        self.assertEqual(parsed, {
+            2: [{'wrong': 'orucu! sırasında', 'right': 'orucu sırasında'}],
+            3: [{'wrong': 'clindeki', 'right': 'elindeki'}, {'wrong': 'getirccck', 'right': 'getirecek'}],
+        })
 
     def test_proofread_book_resumes_skips_edited_and_fixes_shifted_page(self):
         work = self.root / 'kitap-pdf'

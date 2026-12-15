@@ -577,7 +577,8 @@ export async function openPdfImport(path = null, target = 'reading') {
   const info = await act('pdf_info', path);
   if (!info) return;
   app.pdfImport = { open: true, info, title: info.title, author: info.author, target,
-                    proofread: false, ignoreTextLayer: false, running: false, progress: null, result: null };
+                    proofread: false, proofreadModel: info.llm?.model || '', ignoreTextLayer: false,
+                    running: false, progress: null, result: null };
 }
 
 export function closePdfImport() {

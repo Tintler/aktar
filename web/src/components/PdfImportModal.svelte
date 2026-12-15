@@ -2,6 +2,7 @@
   // PDF'den kitap (F138): taranmis PDF okunur, EPUB yapilir; Okuma'da acilir ya da Kitap Cevir'e gider.
   // Durum app.pdfImport'ta (pencere kapansa da is surer, bitince bildirim gelir).
   import Modal from './Modal.svelte';
+  import ModelPicker from './ModelPicker.svelte';
   import Icon from '../lib/Icon.svelte';
   import { app, act, closePdfImport, finishPdfImport, openPdfReview, openSettings } from '../lib/state.svelte.js';
   import { call } from '../lib/api.js';
@@ -9,9 +10,22 @@
   const job = app.pdfImport;
   const info = $derived(job.info);
   const percent = $derived(job.progress?.total ? Math.round((job.progress.done * 100) / job.progress.total) : 0);
+  const chatNames = $derived((app.models.names ?? [])
+    .filter((n) => !n.toLowerCase().includes('embed'))
+    .sort((a, b) => a.localeCompare(b)));
+  const modelOptions = $derived(job.proofreadModel && !chatNames.includes(job.proofreadModel)
+    ? [job.proofreadModel, ...chatNames] : chatNames);
+  const defaultModelLabel = $derived(info.model ? `Etkin model (${info.model})` : '(etkin sohbet modeli)');
+
+  $effect(() => {
+    if (job.proofread && !(app.models.names ?? []).length && app.models.state !== 'probing') {
+      call('refresh_models');
+    }
+  });
 
   async function start() {
-    const result = await act('pdf_convert', info.path, job.title, job.author, job.target, Boolean(job.proofread), Boolean(job.ignoreTextLayer));
+    const result = await act('pdf_convert', info.path, job.title, job.author, job.target,
+                             Boolean(job.proofread), Boolean(job.ignoreTextLayer), job.proofreadModel || '');
     if (result?.started) { job.running = true; job.progress = { stage: 'Başlıyor…', done: 0, total: info.pages }; }
   }
 </script>
@@ -54,9 +68,17 @@
         <input type="checkbox" bind:checked={job.proofread} />
         <div>
           <b>Dil modeliyle OCR hatalarını düzelt</b>
-          <small>Okuma sonrası bozuk harf ve kelimeleri (ör. hem → herı) etkin sohbet modeliyle düzeltir; üsluba dokunmaz.{#if info.llm?.done} ({info.llm.done} sayfa daha önce düzeltilmiş, kaldığı yerden sürer.){/if}</small>
+          <small>Okuma sonrası bozuk harf ve kelimeleri (ör. hem → herı) dil modeliyle düzeltir; üsluba dokunmaz.{#if info.llm?.done} ({info.llm.done} sayfa daha önce düzeltilmiş, kaldığı yerden sürer.){/if}</small>
         </div>
       </label>
+      {#if job.proofread}
+        <div class="model-row">
+          <span>Düzeltme modeli</span>
+          <div class="mp"><ModelPicker bind:value={job.proofreadModel} options={modelOptions} empty={defaultModelLabel} /></div>
+          <button type="button" class="icon-btn sm" title="Modelleri sunucudan yenile" disabled={app.models.state === 'probing'}
+            onclick={() => call('refresh_models')}><Icon name="refresh" size={14} spin={app.models.state === 'probing'} /></button>
+        </div>
+      {/if}
       {#if info.has_text_layer}
         <label class="chk">
           <input type="checkbox" bind:checked={job.ignoreTextLayer} />
@@ -103,6 +125,9 @@
   .chk input { margin-top: 3px; accent-color: var(--accent); flex: none; }
   .chk b { display: block; font-size: 13px; font-weight: 600; color: var(--text); }
   .chk small { display: block; font-size: 12px; color: var(--dim); line-height: 1.45; margin-top: 2px; }
+  .model-row { display: flex; align-items: center; gap: 8px; padding-left: 24px; }
+  .model-row > span { font-size: 12px; color: var(--secondary); white-space: nowrap; }
+  .model-row .mp { flex: 1; min-width: 0; }
   .hint { color: var(--dim); font-size: 12px; line-height: 1.55; }
   .link { color: var(--accent); font-size: 12px; }
   .link:hover { text-decoration: underline; }
