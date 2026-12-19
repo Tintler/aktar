@@ -2,6 +2,12 @@
 
 Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/) düzenindedir: yeni özellik ikinci, yalnızca düzeltme üçüncü sayıyı artırır. Ayrıntılı geçmiş `git log` içindeki `F<numara>` commit'lerindedir.
 
+## 2.61.0 — 2026-12-19
+
+### Eklenen
+
+- **EPUB dosyaları için dil modeliyle metin/OCR düzeltme:** Herhangi bir `.epub` dosyasını *EPUB düzenle* ekranında açıp seçili dil modeliyle tüm kitabı (`Modelle düzelt`) ya da yalnızca seçili bölümü (`Bu bölümü düzelt`) tarayabilirsiniz. `zamanırı → zamanın`, `kullanıları → kullanılan`, `Soyguncunurn → Soyguncunun`, `herı → hem` gibi OCR/dizgi hataları koruyuculu JSON yamalarıyla düzeltilir; üsluba, eski kelimelere, özel isimlere ve kesme işaretlerine dokunulmaz. Yarıda durdurulursa kaldığı bölümden sürer; kaydedilirken yamalar yalnızca XHTML metin düğümlerine uygulandığı için görseller, bağlantılar, italik/kalın biçimlendirme ve stiller korunur.
+
 ## 2.60.1 — 2026-12-19
 
 ### Düzeltilen

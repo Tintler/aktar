@@ -20,8 +20,10 @@ import zipfile
 from book_reader import DOCUMENT_TYPES, EpubBook
 from epub_import import decode_document, local, target
 from epub_meta import book_info
+import epub_proofread
 import languages
 import pdf_book
+import pdf_proofread
 
 _BLOCK_TAGS = {'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'li', 'pre'}
 _HEADING_TAGS = {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}
@@ -144,6 +146,7 @@ def inspect(epub_path):
         sec = entry['section']
         if sec not in toc_by_section:
             toc_by_section[sec] = entry
+    llm = epub_proofread.store_summary(path)
     chapters = []
     with zipfile.ZipFile(path) as archive:
         for index, section in enumerate(book.sections):
@@ -162,6 +165,7 @@ def inspect(epub_path):
                 'in_toc': toc_entry is not None,
                 'size': section['size'],
                 'has_rich': extracted.has_rich,
+                'llm_fixes': llm['by_section'].get(member, 0),
                 'preview': _preview_text(extracted.paragraphs),
             })
     pdf_src, pdf_work = pdf_book.find_work_for_epub(path)
@@ -175,12 +179,14 @@ def inspect(epub_path):
         'cover': meta['cover'],
         'has_pdf_work': pdf_work is not None,
         'pdf_path': str(pdf_src) if pdf_src is not None else (str(pdf_work) if pdf_work is not None else ''),
+        'llm': llm,
         'chapters': chapters,
     }
 
 
-def section_content(epub_path, sources):
-    """Bir (veya birlestirilmis birden cok) spine bolumunun duzenlenebilir metnini ve paragraflarini dondurur."""
+def section_content(epub_path, sources, apply_llm=True):
+    """Bir (veya birlestirilmis birden cok) spine bolumunun duzenlenebilir metnini ve paragraflarini dondurur.
+    apply_llm=True ise kayitli LLM yamalari uygulanmis halini ve uygulanan yamalari birlikte verir."""
     path = Path(str(epub_path))
     if not path.is_file():
         raise ValueError('EPUB dosyası bulunamadı: ' + str(epub_path))
@@ -197,10 +203,24 @@ def section_content(epub_path, sources):
             extracted = _extract(archive.read(member), member)
             has_rich = has_rich or extracted.has_rich
             paragraphs.extend(extracted.paragraphs)
-    text = '\n\n'.join(p['text'] for p in paragraphs)
+    raw_text = '\n\n'.join(p['text'] for p in paragraphs)
+    text = raw_text
+    applied = []
+    if apply_llm:
+        patches = epub_proofread.section_patches(path, source_list)
+        if patches:
+            text, applied = pdf_proofread.apply_patches(raw_text, patches, trusted=True)
+            if applied:
+                updated_paras = []
+                for p in paragraphs:
+                    patched, _a = pdf_proofread.apply_patches(p['text'], patches, trusted=True)
+                    updated_paras.append({'text': patched, 'heading': p['heading']})
+                paragraphs = updated_paras
     return {
         'text': text,
+        'raw_text': raw_text,
         'has_rich': has_rich,
+        'llm_patches': applied,
         'paragraphs': [{'ordinal': i, 'text': p['text'][:240], 'heading': p['heading']}
                        for i, p in enumerate(paragraphs)],
     }
@@ -432,6 +452,15 @@ def save(epub_path, data, output_path=None):
         new_files = []       # [(member, bytes)]
         spine_ids = []
         toc_list = []        # [(level, play_order, member, title)]
+        stored_llm = epub_proofread.load_store(src_path)['patches']
+
+        def _chapter_patches(src_list):
+            combined = []
+            for m in src_list:
+                for p in stored_llm.get(m, ()):
+                    if p not in combined:
+                        combined.append(p)
+            return combined
 
         for number, chapter in enumerate(cleaned_chapters, 1):
             ch_id = f'c{number}'
@@ -442,11 +471,15 @@ def save(epub_path, data, output_path=None):
             sources = [s for s in chapter['sources'] if s in names]
             if not chapter['edited'] and len(sources) == 1:
                 # Dokunulmamis orijinal bolum: ayni yolda (cakisirsa benzersiz adla), bayt bayt korunur.
+                # Kayitli LLM yamasi varsa yalnizca XHTML metin dugumlerine uygulanir (resim/CSS korunur).
                 member = sources[0] if sources[0] not in used_members else _unique_member(
                     posixpath.dirname(sources[0]), Path(sources[0]).stem, used_members
                 )
                 used_members.add(member)
                 content = archive.read(sources[0])
+                ch_patches = _chapter_patches(sources)
+                if ch_patches:
+                    content = epub_proofread.apply_patches_to_xhtml(content, sources[0], ch_patches)
             elif not chapter['edited'] and len(sources) >= 2:
                 # Birlestirilmis bolum: ilk bolumun dizininde birlestirilir.
                 base_dir = posixpath.dirname(sources[0])
@@ -454,6 +487,9 @@ def save(epub_path, data, output_path=None):
                 member = sources[0] if sources[0] not in used_members else _unique_member(base_dir, stem, used_members)
                 used_members.add(member)
                 content = _merge_xhtml(archive, sources, chapter['title'], language)
+                ch_patches = _chapter_patches(sources)
+                if ch_patches:
+                    content = epub_proofread.apply_patches_to_xhtml(content, sources[0], ch_patches)
             else:
                 # Metni duzenlenmis ya da bolunmus bolum.
                 if sources and sources[0] not in used_members:
@@ -531,4 +567,6 @@ def save(epub_path, data, output_path=None):
         for member, content in extra_files:
             out.writestr(member, content)
     temp.replace(dst_path)
+    if dst_path.resolve() == src_path.resolve():
+        epub_proofread.clear_store(src_path)
     return inspect(dst_path)

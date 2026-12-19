@@ -1,10 +1,13 @@
 <script>
-  // Mevcut EPUB duzenleyici (F248): ustveri (kitap adi, yazar, dil), icindekiler tablosu ve bolum siralama
-  // (yukari/asagi, kisim/alt bolum duzeyi, icindekiler gorunurlugu, birlestirme, bolme, silme) ve bolum metni.
-  // Metni degistirilmemis bolumlerin orijinal XHTML, resim ve stilleri korunur.
+  // Mevcut EPUB duzenleyici (F248) + LLM ile metin/OCR duzeltme (F250):
+  // ustveri (kitap adi, yazar, dil), icindekiler tablosu ve bolum siralama (yukari/asagi, kisim/alt bolum duzeyi,
+  // icindekiler gorunurlugu, birlestirme, bolme, silme), bolum metni ve dil modeliyle koruyuculu JSON-yama duzeltme.
+  // Metni elle degistirilmemis bolumlerin orijinal XHTML, resim ve stilleri korunur (model yamalari metin dugumlerine islenir).
   import Icon from '../lib/Icon.svelte';
+  import ModelPicker from '../components/ModelPicker.svelte';
   import { app, act, closeEpubEditor, finishEpubEditor, openPdfReview, toast } from '../lib/state.svelte.js';
   import { confirm, prompt } from '../lib/confirm.svelte.js';
+  import { call } from '../lib/api.js';
 
   const session = $derived(app.epubEditor);
   let summary = $state(app.epubEditor.summary);
@@ -22,10 +25,22 @@
   let loadingSection = $state(false);
   let loadSeq = 0;
   let busy = $state(false);
+  let sectionBusy = $state(false);
   let nextSplitId = 1;
   let savedSig = $state('');
   let paraText = $state('');
   let paraTimer = null;
+  let seenRevision = $state(app.epubEditor.revision || 0);
+  let proofreadModel = $state(app.epubEditor.summary.llm?.model || '');
+
+  const proofreadJob = $derived(app.epubProofread?.path === session?.path ? app.epubProofread : null);
+  const llm = $derived(summary.llm ?? { done: 0, fixes: 0, fixed_sections: [], by_section: {} });
+  const chatNames = $derived((app.models.names ?? [])
+    .filter((n) => !n.toLowerCase().includes('embed'))
+    .sort((a, b) => a.localeCompare(b)));
+  const modelOptions = $derived(proofreadModel && !chatNames.includes(proofreadModel)
+    ? [proofreadModel, ...chatNames] : chatNames);
+  if (!(app.models.names ?? []).length && app.models.state !== 'probing') call('refresh_models');
 
   function makeChapters(list) {
     return list.map((c) => ({
@@ -39,6 +54,7 @@
       edited: false,
       text: null,
       origText: null,
+      llmPatches: [],
     }));
   }
 
@@ -52,9 +68,31 @@
   }
   savedSig = signature();
 
-  const dirty = $derived(signature() !== savedSig);
+  const dirty = $derived(signature() !== savedSig || (llm.fixes ?? 0) > 0);
   const selectedIndex = $derived(chapters.findIndex((c) => c.id === selectedId));
   const selected = $derived(selectedIndex >= 0 ? chapters[selectedIndex] : null);
+
+  function chapterFixes(chapter) {
+    const by = llm.by_section ?? {};
+    return chapter.sources.reduce((sum, s) => sum + (by[s] ?? 0), 0);
+  }
+
+  $effect(() => {
+    const rev = session?.revision || 0;
+    if (rev !== seenRevision && session?.summary) {
+      seenRevision = rev;
+      summary = session.summary;
+      // Elle duzenlenmemis bolumlerin metnini tazele ki model yamalari gorunsun.
+      for (const ch of chapters) {
+        if (!ch.edited) {
+          ch.text = null;
+          ch.origText = null;
+          ch.llmPatches = [];
+        }
+      }
+      if (selected && !selected.edited) selectChapter(selected);
+    }
+  });
 
   function splitParagraphs(raw) {
     return String(raw ?? '')
@@ -88,6 +126,7 @@
     chapter.has_rich = Boolean(res.has_rich);
     chapter.origText = res.text;
     chapter.text = res.text;
+    chapter.llmPatches = res.llm_patches ?? [];
     syncParaText(res.text, true);
   }
 
@@ -105,11 +144,83 @@
     syncParaText(value, false);
   }
 
-  function revertText() {
-    if (!selected || selected.origText === null) return;
-    selected.text = selected.origText;
-    selected.edited = false;
-    syncParaText(selected.origText, true);
+  async function revertText() {
+    if (!selected) return;
+    if (selected.edited && selected.origText !== null) {
+      selected.text = selected.origText;
+      selected.edited = false;
+      syncParaText(selected.origText, true);
+      return;
+    }
+    if (!selected.edited && selected.llmPatches?.length && selected.sources.length) {
+      sectionBusy = true;
+      const res = await act('epub_proofread_clear', session.path, selected.sources).finally(() => (sectionBusy = false));
+      if (!res) return;
+      if (res.summary) summary = res.summary;
+      if (res.view) {
+        selected.text = res.view.text;
+        selected.origText = res.view.text;
+        selected.llmPatches = [];
+        syncParaText(res.view.text, true);
+      }
+      toast('Bu bölümdeki model düzeltmeleri kaldırıldı.');
+    }
+  }
+
+  // ---- LLM ile metin/OCR duzeltme (F250)
+  async function proofreadAll() {
+    if (busy || sectionBusy || proofreadJob) return;
+    const res = await act('epub_proofread', session.path, proofreadModel || '');
+    if (res?.started) {
+      app.epubProofread = { path: res.path || session.path, title: res.title || meta.title,
+        done: llm.done || 0, total: res.total || chapters.length, current: '' };
+    }
+  }
+
+  async function proofreadOne() {
+    if (!selected || sectionBusy || proofreadJob || busy) return;
+    sectionBusy = true;
+    const editedPayload = selected.edited || !selected.sources.length ? (selected.text ?? '') : null;
+    const res = await act('epub_proofread_section', session.path, selected.sources, proofreadModel || '', editedPayload)
+      .finally(() => (sectionBusy = false));
+    if (!res) return;
+    if (editedPayload !== null) {
+      if (typeof res.text === 'string' && res.text !== selected.text) {
+        selected.text = res.text;
+        selected.edited = true;
+        syncParaText(res.text, true);
+      }
+    } else if (res.view) {
+      selected.text = res.view.text;
+      selected.origText = res.view.text;
+      selected.llmPatches = res.view.llm_patches ?? [];
+      syncParaText(res.view.text, true);
+    }
+    if (res.llm) summary = { ...summary, llm: res.llm };
+    const count = res.patches?.length ?? 0;
+    toast(count ? `${count} metin/OCR hatası düzeltildi.` : 'Bu bölümde bariz OCR/metin hatası bulunmadı.', count ? 'ok' : 'info');
+  }
+
+  async function clearProofread() {
+    const ok = await confirm({
+      title: 'Model düzeltmelerini sil',
+      message: 'Dil modeliyle bulunan tüm metin düzeltmeleri kaldırılsın mı? Elle yaptığınız değişiklikler korunur.',
+      ok: 'Temizle', danger: true,
+    });
+    if (!ok) return;
+    busy = true;
+    const res = await act('epub_proofread_clear', session.path, null).finally(() => (busy = false));
+    if (!res) return;
+    if (res.summary) summary = res.summary;
+    for (const ch of chapters) {
+      if (!ch.edited) {
+        ch.text = null;
+        ch.origText = null;
+        ch.llmPatches = [];
+      }
+    }
+    if (selected && !selected.edited) selectChapter(selected);
+    toast('Model düzeltmeleri temizlendi.');
   }
 
   // ---- siralama ve icindekiler islemleri (tamamen anlik)
@@ -139,7 +250,6 @@
       ok: 'Birleştir',
     });
     if (!ok) return;
-    // Iki bolumden biri duzenlendiyse metinlerini birlestir; ikisi de duzenlenmediyse kaynak XHTML'ler arka ucta birlesir.
     if (prev.edited || curr.edited) {
       if (prev.text === null && prev.sources.length) {
         const r = await act('epub_edit_section', session.path, prev.sources);
@@ -153,10 +263,12 @@
       }
       prev.text = [prev.text ?? '', curr.text ?? ''].filter(Boolean).join('\n\n');
       prev.edited = true;
+      prev.llmPatches = [];
     } else {
       prev.sources = [...prev.sources, ...curr.sources];
       prev.text = null;
       prev.origText = null;
+      prev.llmPatches = [];
     }
     prev.has_rich = prev.has_rich || curr.has_rich;
     chapters.splice(index, 1);
@@ -196,6 +308,7 @@
     const after = paras.slice(ordinal).join('\n\n');
     selected.text = before;
     selected.edited = true;
+    selected.llmPatches = [];
     const created = {
       id: `split_${nextSplitId++}`,
       sources: [],
@@ -207,6 +320,7 @@
       edited: true,
       text: after,
       origText: null,
+      llmPatches: [],
     };
     chapters.splice(selectedIndex + 1, 0, created);
     selectedId = created.id;
@@ -291,26 +405,41 @@
     </select>
     <span class="grow"></span>
     {#if dirty}<span class="unsaved">Kaydedilmemiş değişiklik</span>{/if}
+    {#if proofreadJob}
+      <span class="llm-prog"><Icon name="loader" size={14} spin={true} />Düzeltiliyor {proofreadJob.done} / {proofreadJob.total}</span>
+      <button class="btn" onclick={() => call('epub_proofread_cancel')}><Icon name="stop" size={15} />Durdur</button>
+    {:else}
+      <div class="llm-pick" title="Metin düzeltme modeli">
+        <ModelPicker bind:value={proofreadModel} options={modelOptions} empty="(etkin sohbet modeli)" disabled={busy || sectionBusy} />
+      </div>
+      <button class="btn" disabled={busy || sectionBusy} onclick={proofreadAll} title="Seçili dil modeliyle tüm bölümlerdeki OCR ve dizgi hatalarını düzelt (kaldığı yerden sürer)">
+        <Icon name="brain" size={15} />{llm.done > 0 && llm.done < chapters.length ? `Modelle sürdür (${llm.done}/${chapters.length})` : 'Modelle düzelt'}
+      </button>
+      {#if llm.fixes > 0}
+        <button class="btn ghost" disabled={busy || sectionBusy} onclick={clearProofread} title="Dil modeliyle yapılan tüm düzeltmeleri kaldır">Model düzeltmesini sil</button>
+      {/if}
+    {/if}
     {#if summary.has_pdf_work && summary.pdf_path}
-      <button class="btn ghost" disabled={busy} onclick={switchToPdfReview} title="Bu kitabın PDF OCR kaynaklarını ve sayfa sınırlarını gözden geçir">
+      <button class="btn ghost" disabled={busy || Boolean(proofreadJob)} onclick={switchToPdfReview} title="Bu kitabın PDF OCR kaynaklarını ve sayfa sınırlarını gözden geçir">
         <Icon name="fileText" size={15} />PDF gözden geçir
       </button>
     {/if}
-    <button class="btn" disabled={busy || !dirty} onclick={() => save(false)}><Icon name={busy ? 'loader' : 'check'} size={15} spin={busy} />Kaydet</button>
-    <button class="btn primary" disabled={busy} onclick={() => save(true)}><Icon name={busy ? 'loader' : 'book'} size={15} spin={busy} />Kaydet ve oku</button>
+    <button class="btn" disabled={busy || !dirty || Boolean(proofreadJob)} onclick={() => save(false)}><Icon name={busy ? 'loader' : 'check'} size={15} spin={busy} />Kaydet</button>
+    <button class="btn primary" disabled={busy || Boolean(proofreadJob)} onclick={() => save(true)}><Icon name={busy ? 'loader' : 'book'} size={15} spin={busy} />Kaydet ve oku</button>
   </div>
 
   <div class="editor-grid">
     <aside class="chapters card">
-      <div class="head">İçindekiler ve Bölümler <small>{chapters.length}</small></div>
+      <div class="head">İçindekiler ve Bölümler <small>{chapters.length}{#if llm.fixes > 0} · {llm.fixes} model düzeltmesi{/if}</small></div>
       <div class="list">
         {#each chapters as chapter, index (chapter.id)}
+          {@const fixes = chapterFixes(chapter)}
           <div class="ch" class:on={chapter.id === selectedId} class:sub={chapter.level === 1} class:hidden-toc={!chapter.in_toc}>
             <button class="num-btn" title="Bölümü aç ({index + 1})" aria-label="{index + 1}. bölüm: {chapter.title}" onclick={() => selectChapter(chapter)}>
               {index + 1}
             </button>
             <input class="name" bind:value={chapter.title} onfocus={() => selectChapter(chapter)} aria-label="Bölüm adı" />
-            {#if chapter.edited}<span class="dot-edit" title="Metin düzenlendi"></span>{/if}
+            {#if chapter.edited}<span class="dot-edit" title="Metin elle düzenlendi"></span>{:else if fixes > 0}<span class="fix-pill" title="{fixes} model düzeltmesi">+{fixes}</span>{/if}
             <button class="icon-btn sm" title="Yukarı taşı" aria-label="Yukarı taşı" disabled={index === 0} onclick={() => move(index, -1)}>
               <Icon name="up" size={13} />
             </button>
@@ -332,24 +461,33 @@
           </div>
         {/each}
       </div>
-      <div class="foot-note">Yalnızca ad, sıra, düzey ve içindekiler değiştiğinde bölümlerin özgün biçimi ve görselleri korunur.</div>
+      <div class="foot-note">Model düzeltmeleri kaydedilirken yalnızca metin düğümlerine işlenir; özgün biçim, bağlantılar ve görseller korunur.</div>
     </aside>
 
     <div class="content card">
       {#if selected}
         <div class="head">
           <span class="ellipsis">{selected.title || 'Adsız bölüm'}</span>
-          {#if selected.edited}<span class="badge accent">Metin düzenlendi</span>{/if}
+          {#if selected.edited}<span class="badge warning">Elle düzenlendi</span>{:else if selected.llmPatches?.length}<span class="badge accent">Modelle düzeltildi ({selected.llmPatches.length})</span>{/if}
           {#if loadingSection}<Icon name="loader" size={14} spin={true} />{/if}
           <span class="grow"></span>
-          {#if selected.edited && selected.origText !== null}
-            <button class="btn sm ghost" onclick={revertText} title="Bu bölümdeki metin değişikliklerini geri al">Orijinale dön</button>
+          <button class="btn sm ghost" disabled={sectionBusy || Boolean(proofreadJob) || busy} onclick={proofreadOne} title="Bu bölümdeki OCR/metin hatalarını seçili dil modeliyle düzelt">
+            <Icon name={sectionBusy ? 'loader' : 'brain'} size={13} spin={sectionBusy} />Bu bölümü düzelt
+          </button>
+          {#if (selected.edited && selected.origText !== null) || (!selected.edited && selected.llmPatches?.length)}
+            <button class="btn sm ghost" disabled={sectionBusy || Boolean(proofreadJob)} onclick={revertText} title="Bu bölümdeki değişiklikleri geri al">Orijinale dön</button>
           {/if}
         </div>
+        {#if !selected.edited && selected.llmPatches?.length}
+          <div class="patches">
+            <b>Model düzeltmeleri:</b>
+            {#each selected.llmPatches as p}<span class="patch"><s>{p.wrong}</s> → <span>{p.right}</span></span>{/each}
+          </div>
+        {/if}
         {#if selected.has_rich}
           <div class="rich-note">
             <Icon name="info" size={14} />
-            <span>Bu bölümde resim veya tablo bulunuyor. Yalnızca bölüm başlığını, sırasını veya düzeyini değiştirirseniz özgün içerik korunur; metni düzenlerseniz sade metin olarak kaydedilir.</span>
+            <span>Bu bölümde resim veya tablo bulunuyor. Yalnızca başlık, sıra, düzey ya da model düzeltmesi yaparsanız özgün içerik korunur; metni elle düzenlerseniz sade metin olarak kaydedilir.</span>
           </div>
         {/if}
         {#if loadingSection && selected.text === null}
@@ -386,12 +524,20 @@
 
 <style>
   .page-head h1 { margin-right: 6px; flex: none; }
-  .meta { width: 220px; }
-  .meta.small { width: 160px; }
-  .lang { width: 115px; }
+  .meta { width: 200px; }
+  .meta.small { width: 150px; }
+  .lang { width: 110px; }
   .grow { flex: 1; }
   .unsaved { color: var(--accent); font-size: 12px; font-weight: 600; }
-  .editor-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 14px; padding: 0 32px 24px; }
+  .llm-pick { width: 200px; flex: none; }
+  .llm-prog { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--accent); }
+  .patches { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 12px 8px; padding: 7px 10px;
+    border-radius: 8px; background: var(--surface); font-size: 12px; color: var(--secondary); max-height: 84px; overflow: auto; }
+  .patches b { color: var(--text); font-weight: 600; }
+  .patch { padding: 1px 6px; border-radius: 6px; background: var(--window); border: 1px solid var(--outline); }
+  .patch s { color: var(--danger); text-decoration-thickness: 1.5px; }
+  .patch span { color: var(--ok); font-weight: 600; }
+  .editor-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: 430px minmax(0, 1fr); gap: 14px; padding: 0 32px 24px; }
   .card { min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
   .head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; font-weight: 700; font-size: 13px; }
   .head small { color: var(--dim); font-weight: 500; }
@@ -405,7 +551,9 @@
   .name { flex: 1; min-width: 0; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 5px 6px; color: var(--text); font: inherit; font-size: 13px; }
   .name:hover { border-color: var(--outline); }
   .name:focus { outline: 0; border-color: var(--accent); background: var(--window); }
-  .dot-edit { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; margin: 0 2px; }
+  .dot-edit { width: 6px; height: 6px; border-radius: 50%; background: var(--warning); flex: none; margin: 0 2px; }
+  .fix-pill { font-size: 10px; font-weight: 700; color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent);
+    padding: 1px 5px; border-radius: 999px; flex: none; }
   .icon-btn.off { opacity: .4; }
   .foot-note { padding: 8px 12px; border-top: 1px solid var(--outline); font-size: 11px; color: var(--dim); line-height: 1.45; }
   .rich-note { display: flex; align-items: flex-start; gap: 8px; margin: 0 12px 8px; padding: 8px 10px; border-radius: 8px;

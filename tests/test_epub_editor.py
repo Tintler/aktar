@@ -217,5 +217,164 @@ class BridgeEpubEditorTests(unittest.TestCase):
         self.assertIsNotNone(book_info(epub_path)['cover'])   # eski kapak korundu
 
 
+class EpubProofreadTests(unittest.TestCase):
+    def setUp(self):
+        import bridge
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        for target_name in ('bridge.APP_DIR', 'book_core.APP_DIR', 'app_core.APP_DIR'):
+            patcher = mock.patch(target_name, self.root)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.events = []
+        self.done = __import__('threading').Event()
+
+        def emit(event, data):
+            self.events.append((event, data))
+            if event == 'epub_proofread' and data.get('finished'):
+                self.done.set()
+
+        self.bridge = bridge.Bridge(emit=emit)
+        self.epub = self.root / 'ocr-hatali.epub'
+        chapters = [
+            {'title': 'Bölüm 1',
+             'paragraphs': ['Genç rahip zamanırı kibar hitap tarzı ile herı de eski bir belge buldu.'],
+             'level': 0},
+            {'title': 'Bölüm 2',
+             'paragraphs': ['Soyguncunurn elindeki alet kullanıları en eski kopyaydı.'],
+             'level': 0},
+        ]
+        pdf_book.write_epub(self.epub, chapters, 'Hatalı EPUB', 'Yazar', 'tr', cover=b'\xff\xd8\xff\xe0COVER')
+        # Bolum 2'ye bicimlendirme, baglanti ve resim ekleyerek korundugunu dogrulayalim.
+        with zipfile.ZipFile(self.epub, 'r') as zin:
+            items = {name: zin.read(name) for name in zin.namelist()}
+        items['OEBPS/images/sekil.png'] = b'\x89PNG\r\n\x1a\nIMG'
+        items['OEBPS/text/bolum002.xhtml'] = (
+            '<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml" lang="tr"><head><title>Bölüm 2</title>'
+            '<style>.zamanırı { color: red; }</style></head>'
+            '<body><h1>Bölüm 2</h1><p class="herı"><em>Soyguncunurn</em> elindeki alet '
+            '<strong>kullanıları</strong> en eski kopyaydı.</p>'
+            '<img src="../images/sekil.png" alt="herı"/></body></html>'
+        ).encode('utf-8')
+        opf = items['OEBPS/content.opf'].decode('utf-8').replace(
+            '</manifest>',
+            '<item id="img1" href="images/sekil.png" media-type="image/png"/></manifest>',
+        )
+        items['OEBPS/content.opf'] = opf.encode('utf-8')
+        with zipfile.ZipFile(self.epub, 'w', zipfile.ZIP_DEFLATED) as zout:
+            zout.writestr(zipfile.ZipInfo('mimetype'), items.pop('mimetype'), compress_type=zipfile.ZIP_STORED)
+            for name, content in items.items():
+                zout.writestr(name, content)
+
+    def test_apply_patches_to_xhtml_preserves_tags_attrs_and_style(self):
+        import xml.etree.ElementTree as ET
+        import epub_proofread
+        raw = (
+            '<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><style>.herı { color: red; }</style></head>'
+            '<body><p class="herı"><em>Soyguncunurn</em> herı de zamanırı kullanıları.</p>'
+            '<img src="herı.png" alt="herı"/></body></html>'
+        ).encode('utf-8')
+        patches = [
+            {'wrong': 'Soyguncunurn', 'right': 'Soyguncunun'},
+            {'wrong': 'herı', 'right': 'hem'},
+            {'wrong': 'zamanırı', 'right': 'zamanın'},
+            {'wrong': 'kullanıları', 'right': 'kullanılan'},
+        ]
+        out = epub_proofread.apply_patches_to_xhtml(raw, 'ch.xhtml', patches).decode('utf-8')
+        self.assertIn('<em>Soyguncunun</em> hem de zamanın kullanılan.', out)
+        self.assertIn('.herı { color: red; }', out)     # <style> bozulmadi
+        self.assertIn('class="herı"', out)               # nitelik bozulmadi
+        self.assertIn('src="herı.png"', out)             # resim yolu bozulmadi
+        ET.fromstring(out.encode('utf-8'))               # gecerli XML
+
+    def test_chunk_text_splits_long_chapters(self):
+        import epub_proofread
+        text = '\n\n'.join(f'Paragraf {i} ' + ('kelime ' * 60) for i in range(20))
+        chunks = epub_proofread.chunk_text(text, limit=1200)
+        self.assertGreater(len(chunks), 3)
+        self.assertTrue(all(len(c) <= 1200 for c in chunks))
+
+    def test_bridge_proofread_book_resumes_applies_on_save_and_clears_store(self):
+        import xml.etree.ElementTree as ET
+        import epub_proofread
+
+        seen_models = []
+
+        def fake_chat(self_client, messages, **_kw):
+            seen_models.append(self_client.cfg.get('model'))
+            text = messages[-1]['content']
+            if 'zamanırı' in text:
+                return ('[{"wrong": "zamanırı", "right": "zamanın"},'
+                        ' {"wrong": "herı", "right": "hem"}]')
+            if 'Soyguncunurn' in text:
+                return ('[{"wrong": "Soyguncunurn", "right": "Soyguncunun"},'
+                        ' {"wrong": "kullanıları", "right": "kullanılan"}]')
+            return '[]'
+
+        with mock.patch('app_core.Client.chat', fake_chat), \
+             mock.patch('bridge_epub.keep_loaded', return_value=[]), \
+             mock.patch('bridge_epub.unload_models'):
+            started = self.bridge.epub_proofread(str(self.epub), 'custom-llm')
+            self.assertTrue(started.get('started'))
+            self.assertTrue(self.done.wait(15))
+
+        finished = [d for e, d in self.events if e == 'epub_proofread' and d.get('finished')][-1]
+        self.assertNotIn('error', finished)
+        self.assertEqual(finished['proofread']['fixes'], 4)
+        self.assertEqual(seen_models, ['custom-llm', 'custom-llm'])
+
+        # Kaydetmeden once orijinal EPUB'a henuz yazilmadi, ama section_content yamali gosterir.
+        self.assertIn('zamanırı', EpubBook(self.epub).section_html(0))
+        sec0 = self.bridge.epub_edit_section(str(self.epub), ['OEBPS/text/bolum001.xhtml'])
+        self.assertIn('zamanın', sec0['text'])
+        self.assertEqual(len(sec0['llm_patches']), 2)
+
+        # Kaydet: yamalar XHTML'e islenir, resim/em/strong/OPF ad alani korunur, depo temizlenir.
+        info = self.bridge.epub_edit_open(str(self.epub))
+        self.assertEqual(info['llm']['fixes'], 4)
+        saved = self.bridge.epub_edit_save(str(self.epub), {
+            'title': info['title'], 'author': info['author'], 'language': info['language'],
+            'chapters': info['chapters'],
+        })
+        self.assertNotIn('error', saved)
+        self.assertEqual(saved['summary']['llm']['fixes'], 0)
+        self.assertFalse(epub_proofread.store_path(self.epub).exists())
+
+        book = EpubBook(self.epub)
+        self.assertIn('zamanın', book.section_html(0))
+        self.assertIn('hem de', book.section_html(0))
+        h1 = book.section_html(1)
+        self.assertIn('<em>Soyguncunun</em>', h1)
+        self.assertIn('<strong>kullanılan</strong>', h1)
+        self.assertIn('data:image/png;base64,', h1)
+        with zipfile.ZipFile(self.epub) as zf:
+            pkg = ET.fromstring(zf.read('OEBPS/content.opf'))
+            self.assertEqual(pkg.tag, '{http://www.idpf.org/2007/opf}package')
+
+    def test_bridge_proofread_single_section_and_clear(self):
+        def fake_chat(self_client, messages, **_kw):
+            return '[{"wrong": "zamanırı", "right": "zamanın"}]'
+
+        with mock.patch('app_core.Client.chat', fake_chat), \
+             mock.patch('bridge_epub.keep_loaded', return_value=[]), \
+             mock.patch('bridge_epub.unload_models'):
+            res = self.bridge.epub_proofread_section(str(self.epub), ['OEBPS/text/bolum001.xhtml'], 'm1')
+            self.assertNotIn('error', res)
+            self.assertEqual(len(res['patches']), 1)
+            self.assertIn('zamanın', res['view']['text'])
+            # Elle duzenlenmis metin yolu
+            edited_res = self.bridge.epub_proofread_section(
+                str(self.epub), ['OEBPS/text/bolum001.xhtml'], 'm1', edited_text='Özel metin zamanırı buradaydı.'
+            )
+            self.assertEqual(edited_res['text'], 'Özel metin zamanın buradaydı.')
+
+        cleared = self.bridge.epub_proofread_clear(str(self.epub), ['OEBPS/text/bolum001.xhtml'])
+        self.assertEqual(cleared['summary']['llm']['fixes'], 0)
+        self.assertIn('zamanırı', cleared['view']['text'])
+
+
 if __name__ == '__main__':
     unittest.main()

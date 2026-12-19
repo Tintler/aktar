@@ -35,7 +35,8 @@ export const app = $state({
   version: '',                // F155: uygulama surumu (src/version.py)
   pdfReview: null,            // gozden gecirme: {path, target, summary} (bridge_pdf.pdf_review)
   pdfProofread: null,         // F246: gozden gecirmede calisan LLM OCR duzeltme {path, done, total, seq}
-  epubEditor: null,           // F248: mevcut EPUB duzenleyici {path, target, summary} (bridge_epub.epub_edit_open)
+  epubEditor: null,           // F248: mevcut EPUB duzenleyici {path, target, summary, revision} (bridge_epub.epub_edit_open)
+  epubProofread: null,        // F250: EPUB duzenleyicide calisan LLM metin duzeltme {path, title, done, total, current}
   settingsTab: 'models',      // Ayarlar sayfasinin acik kategorisi (ui.json 'settings_tab')
   // Sesli okuma (bridge_tts): motor durumu, kurulu motorlar, hazirlama/kayit ilerlemesi, tercihler (ui.json 'tts').
   tts: { state: 'idle', message: '', device: null, exporting: false },
@@ -405,6 +406,25 @@ export async function init() {
       return;
     }
     app.pdfProofread = { path: data.path, done: data.done ?? 0, total: data.total ?? 0 };
+  });
+  on('epub_proofread', (data) => {
+    if (data.finished) {
+      app.epubProofread = null;
+      if (app.epubEditor && app.epubEditor.path === data.path && data.summary) {
+        app.epubEditor = { ...app.epubEditor, summary: data.summary, revision: (app.epubEditor.revision || 0) + 1 };
+      }
+      if (data.cancelled) {
+        toast('EPUB metin düzeltme durduruldu; tamamlanan bölümler saklandı.');
+      } else if (data.error) {
+        toast(data.error, 'error');
+      } else {
+        const fixes = data.proofread?.fixes ?? 0;
+        const sections = data.proofread?.fixed_sections?.length ?? 0;
+        toast(fixes ? `EPUB metin düzeltme bitti: ${fixes} düzeltme (${sections} bölüm). Kaydet ile uygulayın.` : 'EPUB metin düzeltme bitti; bariz hata bulunmadı.', 'ok');
+      }
+      return;
+    }
+    app.epubProofread = { path: data.path, title: data.title || '', done: data.done ?? 0, total: data.total ?? 0, current: data.current || '' };
   });
   on('library', (state) => setLibrary(state));
   on('row', ({ row, meta }) => {

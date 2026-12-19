@@ -3,7 +3,7 @@
   // analiz/ozet/indeks, PDF'den kitap, altyazi araclari, ses hazirlama/kaydi) ilerlemeleriyle listelenir; tiklayinca
   // isin sayfasina gidilir. Isler arayuzdeki mevcut durumlardan okunur (her biri kendi olayiyla guncellenir).
   import Icon from '../lib/Icon.svelte';
-  import { app, act, go, setLibrary } from '../lib/state.svelte.js';
+  import { app, act, go, setLibrary, openEpubEditor } from '../lib/state.svelte.js';
   import { subtool, jobText, jobPercent, KIND_NAMES } from '../lib/subtools.svelte.js';
 
   let open = $state(false);
@@ -41,6 +41,13 @@
       list.push({ id: 'pdf', icon: 'fileText', title: "PDF'den kitap", detail: [p.info.name, p.progress?.stage].filter(Boolean).join(' · '),
         percent: pct(p.progress?.done, p.progress?.total), count: p.progress?.total ? `${p.progress.done} / ${p.progress.total} sayfa` : '',
         go: () => (p.open = true) });
+    }
+    const ep = app.epubProofread;
+    if (ep) {
+      list.push({ id: 'epub-proofread', icon: 'brain', title: 'EPUB metin düzeltme',
+        detail: [ep.title, ep.current].filter(Boolean).join(' · '),
+        percent: pct(ep.done, ep.total), count: ep.total ? `${ep.done} / ${ep.total} bölüm` : '',
+        go: () => { if (app.epubEditor?.path === ep.path) go('epubeditor'); else openEpubEditor(ep.path, 'reading'); } });
     }
     const s = subtool.job;
     if (s) {

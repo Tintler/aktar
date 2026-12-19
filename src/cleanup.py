@@ -25,12 +25,13 @@ BOOK_PARTS = (
                                               Path('duygu-etiketleri') / 'yarim' / f'{b}.json']),
     ('cast', 'Karakter sesleri', lambda b: [Path('karakter-sesleri') / f'{b}.json', Path('karakter-sesleri') / 'yarim' / f'{b}.json']),
     ('recap', 'Kitap özeti', lambda b: [Path('kitap-ozetleri') / f'{b}.json']),
+    ('epub_proofread', 'EPUB metin düzeltmeleri', lambda b: [Path('epub-duzeltme') / f'{b}.json']),
     ('art', 'Kitap görselleri', lambda b: [Path('kitap-gorselleri') / b]),
 )
 # kitap kimligiyle adlanan kayitlarin bulundugu klasorler (yetim aramasi): klasor -> (dosya mi, klasor mu)
 _SCAN = (('ses-onbellegi', 'dir'), ('sesli-kitap', 'dir'), ('kitap-gorselleri', 'dir'), ('duygu-etiketleri', 'file'),
          ('duygu-etiketleri/yarim', 'file'), ('karakter-sesleri', 'file'), ('karakter-sesleri/yarim', 'file'),
-         ('kitap-ozetleri', 'file'))
+         ('kitap-ozetleri', 'file'), ('epub-duzeltme', 'file'))
 
 
 def _size(path):

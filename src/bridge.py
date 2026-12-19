@@ -342,6 +342,7 @@ class Bridge(TranslateMixin, BookMixin, ReaderMixin, TtsMixin, CastMixin, Backup
             ({'id': 'recap', 'label': 'Kitap özeti', 'resume': True}, self._recap_running()),
             ({'id': 'cast', 'label': 'Karakter ataması', 'resume': True}, self._cast_running()),
             ({'id': 'pdf_proofread', 'label': 'PDF OCR düzeltme', 'resume': True}, self._pdf_llm_running()),
+            ({'id': 'epub_proofread', 'label': 'EPUB metin düzeltme', 'resume': True}, self._epub_proofread_running()),
         ) if running]
 
     def llm_jobs(self):
@@ -352,7 +353,8 @@ class Bridge(TranslateMixin, BookMixin, ReaderMixin, TtsMixin, CastMixin, Backup
         stopped = self._llm_job_list()
         actions = {'translate': self.cancel_translation, 'book': self.book_stop, 'emotions': self.tts_emotions_cancel,
                    'art': self.art_cancel, 'library': self.queue_stop, 'recap': self.reader_recap_cancel,
-                   'cast': self.tts_cast_cancel, 'pdf_proofread': self.pdf_cancel}
+                   'cast': self.tts_cast_cancel, 'pdf_proofread': self.pdf_cancel,
+                   'epub_proofread': self.epub_proofread_cancel}
         for job in stopped:
             actions[job['id']]()
         if stopped:
@@ -576,6 +578,7 @@ class Bridge(TranslateMixin, BookMixin, ReaderMixin, TtsMixin, CastMixin, Backup
         reasons = (['Çeviri sürüyor.'] if self._running() else []) + (
             ['Kitap çevirisi sürüyor.'] if self._book_running() else []) + (
             ['PDF okunuyor.'] if self._pdf_running() else []) + (
+            ['EPUB metin düzeltme sürüyor.'] if self._epub_proofread_running() else []) + (
             ['Toplu hazırlık sürüyor.'] if self._queue_running() else []) + (
             ['Altyazı/klip işi sürüyor.'] if self._tool_running() else [])
         if not reasons:
@@ -592,6 +595,7 @@ class Bridge(TranslateMixin, BookMixin, ReaderMixin, TtsMixin, CastMixin, Backup
         self._stop_book_for_close()
         self._stop_tts_for_close()
         self._stop_pdf_for_close()
+        self._stop_epub_for_close()
         self._stop_library_for_close()
         self._stop_document_for_close()
         self._stop_player_for_close()
@@ -616,6 +620,7 @@ class Bridge(TranslateMixin, BookMixin, ReaderMixin, TtsMixin, CastMixin, Backup
         self._stop_book_for_close()
         self._stop_tts_for_close()
         self._stop_pdf_for_close()
+        self._stop_epub_for_close()
         self._stop_library_for_close()
         self._stop_document_for_close()
         self._stop_player_for_close()
