@@ -1,10 +1,11 @@
 <script>
-  // PDF'den kitap: gozden gecirme (F139). Solda bolumler (ad, birlestirme, kisim/bolum), ortada sayfa goruntusu,
-  // sagda sayfa metni (duzeltme) ve sayfadaki paragraflar ('Burada bolum baslat'). Bolumler kitap.json'a,
-  // sayfa duzeltmeleri <PDF>-pdf/duzeltme altina yazilir; OCR ciktisi bozulmaz. Bitince kitap yeniden yazilir.
+  // PDF'den kitap: gozden gecirme (F139, F248). Solda bolumler (ad, birlestirme, kisim/bolum),
+  // ortada sayfa goruntusu (kaynak PDF varsa), sagda sayfa metni (duzeltme) ve sayfadaki paragraflar
+  // ('Burada bolum baslat'). Bolumler kitap.json'a, sayfa duzeltmeleri <PDF>-pdf/duzeltme altina yazilir;
+  // OCR ciktisi bozulmaz. Bitince kitap yeniden yazilir.
   import Icon from '../lib/Icon.svelte';
   import ModelPicker from '../components/ModelPicker.svelte';
-  import { app, act, finishPdfReview, toast } from '../lib/state.svelte.js';
+  import { app, act, finishPdfReview, closePdfReview, toast } from '../lib/state.svelte.js';
   import { confirm, prompt } from '../lib/confirm.svelte.js';
   import { call } from '../lib/api.js';
 
@@ -20,10 +21,13 @@
   let text = $state('');
   let busy = $state(false);
   let pageBusy = $state(false);
+  let pageLoading = $state(false);
   let pageInput = $state(1);
+  let pageSeq = 0;
   let seenRevision = $state(app.pdfReview.revision || 0);
   let proofreadModel = $state(app.pdfReview.summary.llm?.model || '');
 
+  const hasPdf = $derived(summary.has_pdf !== false);
   const proofreadJob = $derived(app.pdfProofread?.path === review?.path ? app.pdfProofread : null);
   const llm = $derived(summary.llm ?? { done: 0, fixes: 0, fixed_pages: [] });
   const chatNames = $derived((app.models.names ?? [])
@@ -39,8 +43,10 @@
       seenRevision = rev;
       summary = review.summary;
       if (view && !textDirty) {
-        act('pdf_page', review.path, view.page).then((r) => {
-          if (r && view && r.page === view.page && !textDirty) { view = r; text = r.text; }
+        const targetPage = view.page;
+        const seq = ++pageSeq;
+        act('pdf_page', review.path, targetPage).then((r) => {
+          if (r && seq === pageSeq && view && r.page === targetPage && !textDirty) { view = r; text = r.text; }
         });
       }
     }
@@ -52,12 +58,18 @@
   const dirty = $derived(snapshot() !== saved);
   const textDirty = $derived(view !== null && text !== view.text);
   const warnings = $derived(summary.warnings ?? []);
-  const currentChapter = $derived(view ? chapters.reduce((found, c, i) => (c.page <= view.page ? i : found), 0) : 0);
+  const activePage = $derived(view?.page ?? pageInput);
+  const currentChapter = $derived(chapters.reduce((found, c, i) => (c.page <= activePage ? i : found), 0));
 
   async function openPage(page) {
     if (textDirty && !(await confirm({ title: 'Sayfa metni kaydedilmedi', message: 'Bu sayfadaki düzeltme kaydedilmeden başka sayfaya geçilsin mi?', ok: 'Kaydetmeden geç' }))) return;
     page = Math.max(1, Math.min(summary.pages, Math.round(Number(page) || 1)));
+    pageInput = page;
+    const seq = ++pageSeq;
+    pageLoading = true;
     const result = await act('pdf_page', review.path, page);
+    if (seq !== pageSeq) return;
+    pageLoading = false;
     if (!result) return;
     view = result;
     text = result.text;
@@ -168,7 +180,7 @@
   async function saveStructure() {
     const data = { ...meta, chapters: chapters.map(({ title, page, ordinal, skip, level }) => ({ title, page, ordinal, skip, level })) };
     const result = await act('pdf_save_structure', review.path, data);
-    if (result) { reset(result); return true; }
+    if (result) { reset(result); toast('Bölüm yapısı kaydedildi.', 'ok'); return true; }
     return false;
   }
 
@@ -180,14 +192,24 @@
     busy = false;
     if (result) finishPdfReview(result);
   }
+
+  async function close() {
+    if ((dirty || textDirty) && !(await confirm({
+      title: 'Kaydedilmemiş değişiklikler',
+      message: 'Kaydedilmemiş değişiklikler var. Çıkmak istiyor musunuz?',
+      ok: 'Kaydetmeden çık', cancel: 'Vazgeç', danger: true,
+    }))) return;
+    closePdfReview();
+  }
 </script>
 
 <section class="page">
   <div class="page-head">
+    <button class="icon-btn" title="Gözden geçirmeden çık" aria-label="Gözden geçirmeden çık" onclick={close}><Icon name="back" size={18} /></button>
     <h1 class="ellipsis" title={summary.name}>Gözden geçir</h1>
-    <input class="field meta" bind:value={meta.title} placeholder="Kitap adı" title="Kitap adı" />
-    <input class="field meta small" bind:value={meta.author} placeholder="Yazar" title="Yazar" />
-    <select class="field lang" bind:value={meta.language} title="Kitabın dili">
+    <input class="field meta" bind:value={meta.title} placeholder="Kitap adı" title="Kitap adı" aria-label="Kitap adı" />
+    <input class="field meta small" bind:value={meta.author} placeholder="Yazar" title="Yazar" aria-label="Yazar" />
+    <select class="field lang" bind:value={meta.language} title="Kitabın dili" aria-label="Kitabın dili">
       {#each languageChoices as l}<option value={l.code}>{l.label}</option>{/each}
     </select>
     <span class="grow"></span>
@@ -212,17 +234,17 @@
       {review.target === 'books' ? "Kitabı oluştur ve Kitap Çevir'de aç" : 'Kitabı oluştur ve oku'}</button>
   </div>
 
-  <div class="review">
+  <div class="review" class:no-pdf={!hasPdf}>
     <aside class="chapters card">
       <div class="head">Bölümler <small>{chapters.length}</small></div>
       <div class="list">
         {#each chapters as chapter, index (chapter.page + ':' + chapter.ordinal)}
           <div class="ch" class:on={index === currentChapter} class:sub={chapter.level === 1}>
-            <button class="go" title="{chapter.page}. sayfaya git" onclick={() => openPage(chapter.page)}>{chapter.page}</button>
+            <button class="go" title="{chapter.page}. sayfaya git" aria-label="{chapter.title}: {chapter.page}. sayfaya git" onclick={() => openPage(chapter.page)}>{chapter.page}</button>
             <input class="name" bind:value={chapter.title} aria-label="Bölüm adı" />
-            <button class="icon-btn sm" title={chapter.level ? 'Üst düzeye al (kısım)' : 'Önceki kısmın altına al'} onclick={() => toggleLevel(chapter)}>
+            <button class="icon-btn sm" title={chapter.level ? 'Üst düzeye al (kısım)' : 'Önceki kısmın altına al'} aria-label={chapter.level ? 'Üst düzeye al' : 'Alt bölüm yap'} onclick={() => toggleLevel(chapter)}>
               <Icon name={chapter.level ? 'back' : 'forward'} size={13} /></button>
-            <button class="icon-btn sm" title="Önceki bölümle birleştir" disabled={index === 0} onclick={() => mergeUp(index)}><Icon name="up" size={13} /></button>
+            <button class="icon-btn sm" title="Önceki bölümle birleştir" aria-label="Önceki bölümle birleştir" disabled={index === 0} onclick={() => mergeUp(index)}><Icon name="up" size={13} /></button>
           </div>
         {/each}
       </div>
@@ -236,22 +258,37 @@
       {/if}
     </aside>
 
-    <div class="viewer card">
-      <div class="nav">
-        <button class="icon-btn sm" title="Önceki sayfa" disabled={!view || view.page <= 1} onclick={() => openPage(view.page - 1)}><Icon name="back" size={15} /></button>
-        <input class="field num" type="number" min="1" max={summary.pages} bind:value={pageInput} onchange={() => openPage(pageInput)} />
-        <span class="dim">/ {summary.pages}</span>
-        <button class="icon-btn sm" title="Sonraki sayfa" disabled={!view || view.page >= summary.pages} onclick={() => openPage(view.page + 1)}><Icon name="forward" size={15} /></button>
-        {#if view?.edited}<span class="badge warning">Elle düzeltildi</span>{:else if view?.llm_patches?.length}<span class="badge accent">Modelle düzeltildi ({view.llm_patches.length})</span>{/if}
+    {#if hasPdf}
+      <div class="viewer card">
+        <div class="nav">
+          <button class="icon-btn sm" title="Önceki sayfa" aria-label="Önceki sayfa" disabled={!view || view.page <= 1} onclick={() => openPage(view.page - 1)}><Icon name="back" size={15} /></button>
+          <input class="field num" type="number" min="1" max={summary.pages} bind:value={pageInput} onchange={() => openPage(pageInput)} aria-label="Sayfa numarası" />
+          <span class="dim">/ {summary.pages}</span>
+          <button class="icon-btn sm" title="Sonraki sayfa" aria-label="Sonraki sayfa" disabled={!view || view.page >= summary.pages} onclick={() => openPage(view.page + 1)}><Icon name="forward" size={15} /></button>
+          {#if pageLoading}<Icon name="loader" size={14} spin={true} />{/if}
+          {#if view?.edited}<span class="badge warning">Elle düzeltildi</span>{:else if view?.llm_patches?.length}<span class="badge accent">Modelle düzeltildi ({view.llm_patches.length})</span>{/if}
+        </div>
+        <div class="image">{#if view?.image}<img src={view.image} alt="{view.page}. sayfa" />{:else if pageLoading}<div class="empty">Sayfa yükleniyor…</div>{/if}</div>
       </div>
-      <div class="image">{#if view}<img src={view.image} alt="{view.page}. sayfa" />{/if}</div>
-    </div>
+    {/if}
 
     <div class="editor card">
+      {#if !hasPdf}
+        <div class="nav">
+          <button class="icon-btn sm" title="Önceki sayfa" aria-label="Önceki sayfa" disabled={!view || view.page <= 1} onclick={() => openPage(view.page - 1)}><Icon name="back" size={15} /></button>
+          <input class="field num" type="number" min="1" max={summary.pages} bind:value={pageInput} onchange={() => openPage(pageInput)} aria-label="Sayfa numarası" />
+          <span class="dim">/ {summary.pages}</span>
+          <button class="icon-btn sm" title="Sonraki sayfa" aria-label="Sonraki sayfa" disabled={!view || view.page >= summary.pages} onclick={() => openPage(view.page + 1)}><Icon name="forward" size={15} /></button>
+          {#if pageLoading}<Icon name="loader" size={14} spin={true} />{/if}
+          {#if view?.edited}<span class="badge warning">Elle düzeltildi</span>{:else if view?.llm_patches?.length}<span class="badge accent">Modelle düzeltildi ({view.llm_patches.length})</span>{/if}
+          <span class="grow"></span>
+          <span class="dim">Kaynak PDF bulunamadı · OCR metinlerinden düzenleniyor</span>
+        </div>
+      {/if}
       {#if view}
         <div class="head">Sayfa metni
           <span class="grow"></span>
-          <button class="btn sm ghost" disabled={pageBusy || Boolean(proofreadJob)} onclick={proofreadOne} title="Bu sayfadaki OCR hatalarını etkin sohbet modeliyle düzelt">
+          <button class="btn sm ghost" disabled={pageBusy || Boolean(proofreadJob)} onclick={proofreadOne} title="Bu sayfadaki OCR hatalarını seçili dil modeliyle düzelt">
             <Icon name={pageBusy ? 'loader' : 'brain'} size={13} spin={pageBusy} />Bu sayfayı düzelt
           </button>
           {#if view.edited || view.llm_patches?.length}<button class="btn sm ghost" disabled={pageBusy || Boolean(proofreadJob)} onclick={revertPage} title="Düzeltmeleri sil, ham OCR metnine dön">OCR'a dön</button>{/if}
@@ -263,7 +300,7 @@
             {#each view.llm_patches as p}<span class="patch"><s>{p.wrong}</s> → <span>{p.right}</span></span>{/each}
           </div>
         {/if}
-        <textarea class="field text selectable" bind:value={text} spellcheck="false"></textarea>
+        <textarea class="field text selectable" bind:value={text} spellcheck="false" aria-label="Sayfa metni"></textarea>
         <div class="head">Bu sayfadaki paragraflar <small>bölüm başlatmak için</small></div>
         <div class="paras">
           {#each view.paragraphs as paragraph}
@@ -277,6 +314,8 @@
             <div class="empty">Bu sayfada metin yok.</div>
           {/each}
         </div>
+      {:else}
+        <div class="empty pad">Sayfa yükleniyor…</div>
       {/if}
     </div>
   </div>
@@ -284,12 +323,12 @@
 
 <style>
   .page-head h1 { margin-right: 6px; flex: none; }
-  .meta { width: 260px; }
-  .meta.small { width: 180px; }
-  .lang { width: 120px; }
+  .meta { width: 220px; }
+  .meta.small { width: 160px; }
+  .lang { width: 115px; }
   .grow { flex: 1; }
   .unsaved { color: var(--accent); font-size: 12px; font-weight: 600; }
-  .llm-pick { width: 210px; flex: none; }
+  .llm-pick { width: 200px; flex: none; }
   .llm-prog { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--accent); }
   .patches { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 12px 8px; padding: 7px 10px;
     border-radius: 8px; background: var(--surface); font-size: 12px; color: var(--secondary); max-height: 76px; overflow: auto; }
@@ -298,6 +337,7 @@
   .patch s { color: var(--danger); text-decoration-thickness: 1.5px; }
   .patch span { color: var(--ok); font-weight: 600; }
   .review { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr) minmax(0, 1fr); gap: 14px; padding: 0 32px 24px; }
+  .review.no-pdf { grid-template-columns: 320px minmax(0, 1fr); }
   .card { min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
   .head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; font-weight: 700; font-size: 13px; }
   .head small { color: var(--dim); font-weight: 500; }
@@ -316,7 +356,7 @@
   .w:hover { background: var(--surface-hover); }
   .w b { color: var(--warning); min-width: 28px; }
   .edited { font-size: 12px; color: var(--dim); padding: 6px; }
-  .viewer .nav { display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--outline); }
+  .nav { display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--outline); }
   .num { width: 76px; height: 30px; }
   .dim { color: var(--dim); font-size: 13px; }
   .image { flex: 1; overflow: auto; background: var(--window); display: flex; justify-content: center; padding: 12px; }
@@ -327,5 +367,7 @@
   .para.start { box-shadow: inset 3px 0 0 var(--accent); }
   .ptext { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--secondary); }
   .para .btn { flex: none; }
+  .empty { color: var(--dim); font-size: 13px; padding: 12px; text-align: center; }
+  .empty.pad { padding: 36px; }
   @media (max-width: 1300px) { .review { grid-template-columns: 240px minmax(0, 1fr); } .editor { grid-column: 1 / -1; min-height: 360px; } }
 </style>

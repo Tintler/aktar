@@ -435,6 +435,19 @@ class ProofreadTests(unittest.TestCase):
         self.assertEqual(len(called), 1)
         self.assertEqual(texts, ['Görselden okunan temiz metin.'])
 
+    def test_load_texts_cache_invalidates_on_edit_and_llm_change(self):
+        work = self.root / 'Cache-pdf'
+        (work / 'ocr').mkdir(parents=True)
+        (work / 'ocr' / '0001.txt').write_text('BÖLÜM 1\n\nMetinde herı hata var.', encoding='utf-8')
+        (work / 'ocr' / '0002.txt').write_text('İkinci sayfa metni.', encoding='utf-8')
+        self.assertIn('herı', pdf_book.load_texts(None, work)[0])
+        pdf_proofread.save_store(work, {'model': 'm', 'done': [1], 'patches': {'1': [{'wrong': 'herı', 'right': 'hem'}]}})
+        self.assertIn('hem', pdf_book.load_texts(None, work)[0])
+        pdf_book.save_page(work, 1, 'BÖLÜM 1\n\nElle düzeltilmiş metin.')
+        self.assertIn('Elle düzeltilmiş', pdf_book.load_texts(None, work)[0])
+        pdf_book.revert_page(work, 1)
+        self.assertIn('herı', pdf_book.load_texts(None, work)[0])
+
 
 if __name__ == '__main__':
     unittest.main()

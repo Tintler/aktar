@@ -1,7 +1,7 @@
 {
   "name": "aktar-web",
   "private": true,
-  "version": "2.59.1",
+  "version": "2.60.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

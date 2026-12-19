@@ -2,6 +2,17 @@
 
 Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/) düzenindedir: yeni özellik ikinci, yalnızca düzeltme üçüncü sayıyı artırır. Ayrıntılı geçmiş `git log` içindeki `F<numara>` commit'lerindedir.
 
+## 2.60.0 — 2026-12-19
+
+### Düzeltilen
+
+- **PDF gözden geçirme ekranında aşırı kasma:** Dil modeliyle OCR düzeltmesi yapılmış çok sayfalı kitaplarda her sayfa veya bölüm tıklamasında `duzeltme-llm.json` dosyası ve tüm yamalar sayfa sayısı kadar (ör. 388 kez) yeniden okunup doğrulanıyordu; bu da her tıklamada ~11 saniyelik donmaya yol açıyordu. Yama deposu, sayfa metinleri ve sayfa görüntüleri önbelleğe alınarak ve tek dizin taramasına geçilerek sayfa geçişleri milisaniyelere indirildi; hızlı tıklamalardaki sıra karışması da giderildi.
+
+### Eklenen
+
+- **EPUB düzenleyici:** Mevcut herhangi bir EPUB dosyası sonradan açılıp düzenlenebilir (Okuma üst çubuğu → *EPUB düzenle*, kitaplıkta sağ tık → *EPUB'ı düzenle*, okuyucu üst çubuğu ve Kitap Çevir). Kitap adı, yazar, dil, bölüm adları, bölüm sırası (yukarı/aşağı), kısım/alt bölüm düzeyi, İçindekiler görünürlüğü, bölüm birleştirme, paragraftan yeni bölüm ayırma, bölüm silme ve bölüm metni düzenlenebilir. Metnine dokunulmayan bölümlerin özgün XHTML, stil, görsel ve kapak dosyaları olduğu gibi korunur.
+- **PDF'den üretilen EPUB'ları sonradan gözden geçirme:** Yanında `-pdf` çalışma klasörü bulunan EPUB'lar kitaplıktan sağ tık → *PDF gözden geçir* ile yeniden açılabilir; kaynak PDF dosyası taşınmış ya da silinmiş olsa bile kayıtlı OCR metinleri ve bölüm yapısı üzerinden düzenleme yapılıp kapak korunarak EPUB yeniden oluşturulabilir.
+
 ## 2.59.1 — 2026-12-15
 
 ### Düzeltilen

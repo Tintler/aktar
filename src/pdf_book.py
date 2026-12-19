@@ -19,11 +19,13 @@ OCR sonuclari sayfa sayfa saklanir; is yarida kalirsa kaldigi sayfadan surer.
 from __future__ import annotations
 
 import html
+import os
 import re
+import threading
 import unicodedata
 import uuid
 import zipfile
-from collections import Counter
+from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -139,6 +141,7 @@ def clear_ocr(work):
         return
     for path in folder.glob('*.txt'):
         path.unlink(missing_ok=True)
+    invalidate_cache(work)
 
 
 def read_pages(pdf, work, read, progress=None, cancelled=None, log=print, ignore_text_layer=False):
@@ -953,6 +956,140 @@ def write_epub(path, chapters, title, author, language, cover=None):
 EDITS_DIR = 'duzeltme'      # elle duzeltilen sayfa metinleri (OCR ciktisi bozulmaz)
 BOOK_FILE = 'kitap.json'    # kitap adi, yazar, dil ve bolum sinirlari
 REVIEW_LONG_SIDE = 1600
+_OCR_NAME = re.compile(r'^(\d{4})([a-z]?)\.txt$', re.I)
+_CACHE_LOCK = threading.RLock()
+_TEXTS_CACHE = {}           # str(work) -> (sig, [text, ...])
+_TEXTS_CACHE_LIMIT = 4
+_CLEAN_CACHE = {}           # key -> (paragraphs, detected, warnings)
+_IMAGE_CACHE = OrderedDict()  # (pdf_str, mtime_ns, page, long_side) -> data_url
+_IMAGE_CACHE_LIMIT = 24
+
+
+def invalidate_cache(work=None):
+    """Gozden gecirme metin onbellegini temizler (sayfa/OCR degisince)."""
+    with _CACHE_LOCK:
+        if work is None:
+            _TEXTS_CACHE.clear()
+        else:
+            _TEXTS_CACHE.pop(str(Path(work)), None)
+
+
+def _scan_ocr(work):
+    """work/ocr icindeki tum sayfa dosyalarini tek scandir ile tarar: ({sayfa_no: [Path, ...]}, imza)."""
+    folder = Path(work) / 'ocr'
+    by_page = {}
+    count = total_size = max_mtime = 0
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                match = _OCR_NAME.match(entry.name)
+                if not match:
+                    continue
+                number = int(match.group(1))
+                stat = entry.stat()
+                count += 1
+                total_size += stat.st_size
+                if stat.st_mtime_ns > max_mtime:
+                    max_mtime = stat.st_mtime_ns
+                by_page.setdefault(number, []).append((match.group(2).lower(), Path(entry.path)))
+    except OSError:
+        return {}, (0, 0, 0)
+    ordered = {num: [p for _s, p in sorted(items, key=lambda it: it[0])] for num, items in by_page.items()}
+    return ordered, (count, total_size, max_mtime)
+
+
+def _scan_edits(work):
+    """work/duzeltme icindeki elle duzeltilmis sayfalari tek scandir ile tarar: ({sayfa_no: Path}, imza)."""
+    folder = Path(work) / EDITS_DIR
+    by_page = {}
+    count = total_size = max_mtime = 0
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.is_file() or not entry.name.lower().endswith('.txt'):
+                    continue
+                stem = entry.name[:-4]
+                if not stem.isdigit():
+                    continue
+                stat = entry.stat()
+                count += 1
+                total_size += stat.st_size
+                if stat.st_mtime_ns > max_mtime:
+                    max_mtime = stat.st_mtime_ns
+                by_page[int(stem)] = Path(entry.path)
+    except OSError:
+        return {}, (0, 0, 0)
+    return by_page, (count, total_size, max_mtime)
+
+
+def _llm_sig(work):
+    try:
+        stat = pdf_proofread.store_path(work).stat()
+        return (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return None
+
+
+def ocr_page_count(work):
+    """work/ocr icindeki en yuksek sayfa numarasi (kaynak PDF olmadiginda sayfa sayisi icin)."""
+    ocr_map, _sig = _scan_ocr(work)
+    return max(ocr_map) if ocr_map else 0
+
+
+def _total_pages(pdf, work):
+    if pdf is not None and Path(pdf).is_file():
+        return page_count(pdf)
+    return ocr_page_count(work)
+
+
+def _has_work(folder):
+    folder = Path(folder)
+    if not folder.is_dir():
+        return False
+    if (folder / BOOK_FILE).is_file():
+        return True
+    ocr = folder / 'ocr'
+    return ocr.is_dir() and any(ocr.glob('*.txt'))
+
+
+def find_work_for_epub(epub_path):
+    """EPUB bir -pdf calisma klasorundeyse (yaninda kitap.json ya da ocr/ varsa) (pdf_yolu_veya_None, work) dondurur."""
+    epub = Path(epub_path)
+    parent = epub.parent
+    if not _has_work(parent):
+        return None, None
+    candidates = [parent.parent / (epub.stem + '.pdf')]
+    if parent.name.endswith(WORK_SUFFIX):
+        candidates.append(parent.parent / (parent.name[:-len(WORK_SUFFIX)] + '.pdf'))
+    pdf = next((c for c in candidates if c.is_file()), None)
+    return pdf, parent
+
+
+def resolve_source(path):
+    """Gozden gecirme kaynagini cozer: .pdf, -pdf calisma klasoru ya da o klasordeki .epub -> (pdf_veya_None, work)."""
+    target = Path(str(path))
+    if target.is_dir():
+        if _has_work(target):
+            stem = target.name[:-len(WORK_SUFFIX)] if target.name.endswith(WORK_SUFFIX) else target.name
+            candidate = target.parent / (stem + '.pdf')
+            return (candidate if candidate.is_file() else None), target
+        raise ValueError('PDF çalışma klasörü bulunamadı: ' + str(path))
+    if target.suffix.lower() == '.pdf':
+        if target.is_file():
+            return target, work_dir(target)
+        # PDF tasinmis/silinmis ama -pdf calisma klasoru duruyorsa onunla acilabilir.
+        fallback = work_dir(target)
+        if _has_work(fallback):
+            return None, fallback
+        raise ValueError('PDF bulunamadı: ' + str(path))
+    if target.suffix.lower() == '.epub':
+        pdf, work = find_work_for_epub(target)
+        if work is not None:
+            return pdf, work
+        raise ValueError('Bu EPUB için PDF çalışma klasörü bulunamadı.')
+    raise ValueError('PDF bulunamadı: ' + str(path))
 
 
 def _page_files(work, page):
@@ -976,28 +1113,60 @@ def page_text(work, page):
     raw = ocr_text(work, page)
     patches = pdf_proofread.page_patches(work, page)
     if patches:
-        raw, _applied = pdf_proofread.apply_patches(raw, patches)
+        raw, _applied = pdf_proofread.apply_patches(raw, patches, trusted=True)
     return raw
 
 
 def load_raw_texts(pdf, work):
     """Ham OCR sayfa metinleri (elle ya da LLM duzeltmesi olmadan)."""
-    return [ocr_text(work, page) for page in range(1, page_count(pdf) + 1)]
+    ocr_map, _sig = _scan_ocr(work)
+    count = page_count(pdf) if (pdf is not None and Path(pdf).is_file()) else (max(ocr_map) if ocr_map else 0)
+    return ['\n\n'.join(_newlines(p.read_bytes().decode('utf-8')) for p in ocr_map.get(page, ()))
+            for page in range(1, count + 1)]
 
 
 def load_texts(pdf, work):
-    return [page_text(work, page) for page in range(1, page_count(pdf) + 1)]
+    """Tum sayfalarin gecerli metinleri (elle duzeltme > LLM yamali OCR > ham OCR).
+    Tek scandir + tek store okumasi + imza tabanli bellek onbellegi ile milisaniyeler icinde doner."""
+    ocr_map, ocr_sig = _scan_ocr(work)
+    edits_map, edits_sig = _scan_edits(work)
+    count = page_count(pdf) if (pdf is not None and Path(pdf).is_file()) else (max(ocr_map) if ocr_map else 0)
+    sig = (count, ocr_sig, edits_sig, _llm_sig(work))
+    cache_key = str(Path(work))
+    with _CACHE_LOCK:
+        hit = _TEXTS_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return list(hit[1])
+    patches_by_page = pdf_proofread._read_store_cached(work)['patches']
+    texts = []
+    for page in range(1, count + 1):
+        edited = edits_map.get(page)
+        if edited is not None:
+            texts.append(_newlines(edited.read_bytes().decode('utf-8')))
+            continue
+        raw = '\n\n'.join(_newlines(p.read_bytes().decode('utf-8')) for p in ocr_map.get(page, ()))
+        patches = patches_by_page.get(str(page))
+        if patches and raw:
+            raw, _applied = pdf_proofread.apply_patches(raw, patches, trusted=True)
+        texts.append(raw)
+    with _CACHE_LOCK:
+        if len(_TEXTS_CACHE) >= _TEXTS_CACHE_LIMIT:
+            _TEXTS_CACHE.pop(next(iter(_TEXTS_CACHE)))
+        _TEXTS_CACHE[cache_key] = (sig, texts)
+    return list(texts)
 
 
 def save_page(work, page, text):
     path = edit_path(work, page)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(_newlines(text).encode('utf-8'))
+    invalidate_cache(work)
 
 
 def revert_page(work, page):
     edit_path(work, page).unlink(missing_ok=True)
     pdf_proofread.clear_store(work, page)
+    invalidate_cache(work)
 
 
 def edited_pages(work):
@@ -1037,28 +1206,47 @@ def save_book(work, data):
     return value
 
 
-_CLEAN_CACHE = {}
+def _clean_readonly(texts, language=None):
+    """clean_pages sonucu (salt okunur onbellek); sayfa degisiminde 3000+ dict kopyalanmaz."""
+    import hashlib
+    key = hashlib.sha1(('\x00'.join(texts) + '\x01' + str(language)).encode('utf-8')).hexdigest()
+    with _CACHE_LOCK:
+        hit = _CLEAN_CACHE.get(key)
+        if hit is not None:
+            return hit
+    result = clean_pages(texts, language)
+    with _CACHE_LOCK:
+        if len(_CLEAN_CACHE) >= 4:
+            _CLEAN_CACHE.pop(next(iter(_CLEAN_CACHE)))
+        _CLEAN_CACHE[key] = result
+    return result
 
 
 def clean_cached(texts, language=None):
     """clean_pages, ayni metin icin bellekten: gozden gecirmede her sayfa gecisinde yuzlerce sayfa yeniden
     temizlenmesin. Sayfa duzeltilince metin degisir, sonuc yeniden hesaplanir. Son birkac kitap tutulur."""
-    import hashlib
-    key = hashlib.sha1(('\x00'.join(texts) + '\x01' + str(language)).encode('utf-8')).hexdigest()
-    if key not in _CLEAN_CACHE:
-        if len(_CLEAN_CACHE) >= 4:
-            _CLEAN_CACHE.pop(next(iter(_CLEAN_CACHE)))
-        _CLEAN_CACHE[key] = clean_pages(texts, language)
-    paragraphs, detected, warnings = _CLEAN_CACHE[key]
+    paragraphs, detected, warnings = _clean_readonly(texts, language)
     return [dict(p) for p in paragraphs], detected, list(warnings)
 
 
 def detect_structure(pdf, texts, paragraphs, language, log=print):
     """Otomatik bolum sinirlari (yer imleri, icindekiler, basliklar, sayfa duzeni)."""
-    outline = outline_chapters(pdf)
-    augmented = paragraphs if outline else number_chapters(paragraphs, pdf, log)
-    return auto_boundaries(augmented, language, outline, contents_entries(texts),
-                           lambda: layout_pages(augmented, pdf))
+    has_pdf = pdf is not None and Path(pdf).is_file()
+    outline = outline_chapters(pdf) if has_pdf else ()
+    augmented = paragraphs if (outline or not has_pdf) else number_chapters(paragraphs, pdf, log)
+    layout = (lambda: layout_pages(augmented, pdf)) if has_pdf else None
+    return auto_boundaries(augmented, language, outline, contents_entries(texts), layout)
+
+
+def _guess_from_work(work):
+    name = Path(work).name
+    if name.endswith(WORK_SUFFIX):
+        name = name[:-len(WORK_SUFFIX)]
+    name = re.sub(r'\s*\[[^\]]*\]', '', name).replace('_', ' ').strip()
+    parts = [part.strip() for part in name.split(' - ')]
+    if len(parts) == 2:
+        return parts[0], parts[1]
+    return name, ''
 
 
 def analyze(pdf, work, log=print, redetect=False):
@@ -1070,7 +1258,8 @@ def analyze(pdf, work, log=print, redetect=False):
     if not paragraphs:
         raise ValueError("PDF'den metin çıkmadı; OCR ayarlarını (Ayarlar → Kütüphane ve belgeler) kontrol edin.")
     if redetect or not book.get('chapters'):
-        guessed_title, guessed_author = guess_title_author(pdf)
+        has_pdf = pdf is not None and Path(pdf).is_file()
+        guessed_title, guessed_author = guess_title_author(pdf) if has_pdf else _guess_from_work(work)
         book = save_book(work, {'title': book.get('title') or guessed_title,
                                 'author': book.get('author', guessed_author) if book else guessed_author,
                                 'language': language, 'auto': True,
@@ -1082,19 +1271,33 @@ def review(pdf, work, log=print, redetect=False):
     """Gozden gecirme ekraninin ozeti: kitap bilgisi, bolumler (ilk satir ve paragraf sayisiyla), uyarilar."""
     state = analyze(pdf, work, log, redetect)
     chapters = chapters_from(state['paragraphs'], state['book']['chapters'])
+    has_pdf = pdf is not None and Path(pdf).is_file()
     return {'title': state['book']['title'], 'author': state['book']['author'], 'language': state['language'],
             'auto': state['book'].get('auto', False), 'pages': len(state['texts']), 'warnings': state['warnings'],
-            'edited': edited_pages(work), 'llm': pdf_proofread.store_summary(work),
+            'edited': edited_pages(work), 'llm': pdf_proofread.store_summary(work), 'has_pdf': has_pdf,
             'chapters': [{'title': c['title'], 'page': c['page'], 'ordinal': c['ordinal'], 'skip': c['skip'],
                           'level': c['level'], 'count': len(c['paragraphs']),
                           'first': (c['paragraphs'][0] if c['paragraphs'] else '')[:120]} for c in chapters]}
 
 
 def page_image(pdf, page, long_side=REVIEW_LONG_SIDE):
-    """Sayfanin JPEG goruntusu (data URL; cift sayfa taramada tamami)."""
+    """Sayfanin JPEG goruntusu (data URL; cift sayfa taramada tamami). Son sayfalar LRU onbellekte tutulur."""
     import base64
     import io
-    document = documents.open_pdf(pdf)
+    if pdf is None:
+        return ''
+    pdf_path = Path(pdf)
+    try:
+        stat = pdf_path.stat()
+    except OSError:
+        return ''
+    key = (str(pdf_path), stat.st_mtime_ns, int(page), int(long_side))
+    with _CACHE_LOCK:
+        cached = _IMAGE_CACHE.get(key)
+        if cached is not None:
+            _IMAGE_CACHE.move_to_end(key)
+            return cached
+    document = documents.open_pdf(pdf_path)
     try:
         with documents._PDFIUM:
             item = document[page - 1]
@@ -1109,7 +1312,13 @@ def page_image(pdf, page, long_side=REVIEW_LONG_SIDE):
             document.close()
     buffer = io.BytesIO()
     image.save(buffer, 'JPEG', quality=82)
-    return 'data:image/jpeg;base64,' + base64.b64encode(buffer.getvalue()).decode('ascii')
+    url = 'data:image/jpeg;base64,' + base64.b64encode(buffer.getvalue()).decode('ascii')
+    with _CACHE_LOCK:
+        _IMAGE_CACHE[key] = url
+        _IMAGE_CACHE.move_to_end(key)
+        while len(_IMAGE_CACHE) > _IMAGE_CACHE_LIMIT:
+            _IMAGE_CACHE.popitem(last=False)
+    return url
 
 
 def page_view(pdf, work, page):
@@ -1119,12 +1328,38 @@ def page_view(pdf, work, page):
     if not 1 <= page <= len(texts):
         raise ValueError('Sayfa bulunamadı.')
     book = load_book(work)
-    paragraphs, _language, _warnings = clean_cached(texts, book.get('language'))
+    paragraphs, _language, _warnings = _clean_readonly(texts, book.get('language'))
     on_page = [p['text'] for p in paragraphs if p['page'] == page and not p.get('note')]
     patches = pdf_proofread.page_patches(work, page)
     return {'page': page, 'pages': len(texts), 'image': page_image(pdf, page), 'text': texts[page - 1],
             'ocr': ocr_text(work, page), 'edited': edit_path(work, page).exists(), 'llm_patches': patches,
             'paragraphs': [{'ordinal': ordinal, 'text': text[:200]} for ordinal, text in enumerate(on_page)]}
+
+
+def _target_epub(pdf, work):
+    work = Path(work)
+    if pdf is not None:
+        return work / (Path(pdf).stem + '.epub')
+    existing = sorted(work.glob('*.epub'))
+    if existing:
+        return existing[0]
+    stem = work.name[:-len(WORK_SUFFIX)] if work.name.endswith(WORK_SUFFIX) else work.name
+    return work / (stem + '.epub')
+
+
+def _existing_cover(epub_path):
+    """Kaynak PDF yoksa var olan EPUB'in kapak gorselini korur."""
+    epub = Path(epub_path)
+    if not epub.is_file():
+        return None
+    try:
+        with zipfile.ZipFile(epub) as archive:
+            for candidate in ('OEBPS/images/kapak.jpg', 'images/kapak.jpg'):
+                if candidate in archive.namelist():
+                    return archive.read(candidate)
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return None
+    return None
 
 
 def build_epub(pdf, work, texts=None, title=None, author=None, language=None, log=print):
@@ -1137,12 +1372,15 @@ def build_epub(pdf, work, texts=None, title=None, author=None, language=None, lo
                                     author=book['author'] if author is None else author,
                                     language=language or book['language']))
     chapters = chapters_from(state['paragraphs'], book['chapters'])
-    try:
-        cover = cover_jpeg(pdf)
-    except Exception as error:  # kapak olmadan da kitap uretilir
-        log(f'UYARI: Kapak görüntüsü alınamadı: {error}')
-        cover = None
-    target = Path(work) / (Path(pdf).stem + '.epub')
+    target = _target_epub(pdf, work)
+    cover = None
+    if pdf is not None and Path(pdf).is_file():
+        try:
+            cover = cover_jpeg(pdf)
+        except Exception as error:  # kapak olmadan da kitap uretilir
+            log(f'UYARI: Kapak görüntüsü alınamadı: {error}')
+    else:
+        cover = _existing_cover(target)
     write_epub(target, chapters, book['title'], book['author'], book['language'], cover)
     log(f'EPUB oluşturuldu: {target.name} ({len(chapters)} bölüm, dil: {book["language"]})')
     return target, {'language': book['language'], 'chapters': [c['title'] for c in chapters],

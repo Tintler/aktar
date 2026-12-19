@@ -317,8 +317,13 @@ class Library:
     @staticmethod
     def _public(book):
         result = {key: book.get(key) for key in ('id', 'path', 'title', 'author', 'added', 'opened', 'percent', 'position')}
-        result['exists'] = Path(book['path']).exists()
+        path = Path(book['path'])
+        result['exists'] = path.exists()
         result['bookmarks'] = len(book.get('bookmarks', []))
+        parent = path.parent
+        result['has_pdf_work'] = result['exists'] and (
+            (parent / 'kitap.json').is_file() or (parent / 'ocr').is_dir()
+        )
         return result
 
     def list(self):
@@ -377,6 +382,30 @@ class Library:
                 cached = self._cache[book_id] = EpubBook(entry['path'])
             return entry, cached
 
+    def refresh(self, path_or_id):
+        """EPUB diske yeniden yazildiginda onbellegi siler, ustveriyi (ad/yazar) ve konumu gunceller."""
+        with self._lock:
+            data = self._load()
+            key = str(path_or_id)
+            book_id = key if any(b['id'] == key for b in data['books']) else _book_id(Path(key))
+            stored = next((item for item in data['books'] if item['id'] == book_id), None)
+            self._cache.pop(book_id, None)
+            if stored is None:
+                return None
+            epub = Path(stored['path'])
+            if not epub.is_file():
+                return None
+            info = book_info(epub, with_cover=False)
+            stored['title'] = info['title']
+            stored['author'] = info['author']
+            parsed = EpubBook(epub)
+            self._cache[book_id] = parsed
+            pos = stored.get('position')
+            if isinstance(pos, dict) and parsed.sections:
+                pos['section'] = max(0, min(int(pos.get('section', 0)), len(parsed.sections) - 1))
+            self._save(data)
+            return book_id
+
     def open(self, book_id):
         entry, book = self._book(book_id)
         with self._lock:
@@ -384,8 +413,8 @@ class Library:
             stored = self._find(data, book_id)
             stored['opened'] = datetime.now().isoformat(timespec='seconds')
             self._save(data)
-        return {'id': book_id, 'title': entry['title'], 'author': entry['author'], 'toc': book.toc,
-                'language': book.language,
+        return {'id': book_id, 'path': entry['path'], 'title': entry['title'], 'author': entry['author'],
+                'toc': book.toc, 'language': book.language,
                 'sections': [{'size': section['size'], 'title': book.section_title(number)}
                              for number, section in enumerate(book.sections)],
                 'position': entry.get('position') or {'section': 0, 'offset': 0},

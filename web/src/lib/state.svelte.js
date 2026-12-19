@@ -35,6 +35,7 @@ export const app = $state({
   version: '',                // F155: uygulama surumu (src/version.py)
   pdfReview: null,            // gozden gecirme: {path, target, summary} (bridge_pdf.pdf_review)
   pdfProofread: null,         // F246: gozden gecirmede calisan LLM OCR duzeltme {path, done, total, seq}
+  epubEditor: null,           // F248: mevcut EPUB duzenleyici {path, target, summary} (bridge_epub.epub_edit_open)
   settingsTab: 'models',      // Ayarlar sayfasinin acik kategorisi (ui.json 'settings_tab')
   // Sesli okuma (bridge_tts): motor durumu, kurulu motorlar, hazirlama/kayit ilerlemesi, tercihler (ui.json 'tts').
   tts: { state: 'idle', message: '', device: null, exporting: false },
@@ -600,14 +601,66 @@ export async function openPdfReview(path, target = 'reading') {
   const summary = await act('pdf_review', path).finally(() => (app.busy = ''));
   if (!summary) return;
   app.pdfImport = null;
-  app.pdfReview = { path, target, summary };
+  app.epubEditor = null;
+  app.pdfReview = { path: summary.path || path, target, summary };
   app.view = 'pdfreview';
+}
+
+export function closePdfReview() {
+  const target = app.pdfReview?.target || 'reading';
+  app.pdfReview = null;
+  go(target === 'books' ? 'books' : 'reading');
 }
 
 export async function finishPdfReview(result) {
   app.pdfReview = null;
   toast(`Kitap yeniden oluşturuldu (${result.chapters.length} bölüm).`, 'ok');
   await openPdfResult(result);
+}
+
+// F248: Mevcut EPUB dosyasini duzenleme ekraninda acar (yol verilmezse dosya secim penceresi acilir).
+export async function openEpubEditor(path = null, target = 'reading') {
+  app.busy = path ? 'EPUB açılıyor…' : '';
+  const summary = await act('epub_edit_open', path).finally(() => (app.busy = ''));
+  if (!summary) return;
+  app.pdfReview = null;
+  app.epubEditor = { path: summary.path, target, summary };
+  app.view = 'epubeditor';
+}
+
+export function closeEpubEditor() {
+  const target = app.epubEditor?.target || 'reading';
+  app.epubEditor = null;
+  go(target === 'books' ? 'books' : 'reading');
+}
+
+export async function finishEpubEditor(result) {
+  const target = app.epubEditor?.target || 'reading';
+  const savedPath = result?.summary?.path || app.epubEditor?.path;
+  app.epubEditor = null;
+  toast(`EPUB kaydedildi (${result?.summary?.chapters?.length ?? 0} bölüm).`, 'ok');
+  if (target === 'books') {
+    if (savedPath && app.books.book.epub === savedPath) {
+      const snapshot = await act('book_choose_epub', savedPath);
+      if (snapshot) applyBookSnapshot(snapshot);
+    }
+    go('books');
+    return;
+  }
+  let bookId = result?.book_id;
+  if (!bookId && savedPath) {
+    const added = await act('shelf_add', [savedPath]);
+    if (added?.added?.length) bookId = added.added[0];
+    if (added?.books) app.shelf = added.books;
+  } else {
+    const books = await call('shelf_list');
+    if (Array.isArray(books)) app.shelf = books;
+  }
+  if (bookId) {
+    const data = await act('reader_open', bookId);
+    if (data) app.reading = { book: data, section: data.position.section, offset: data.position.offset, percent: data.percent };
+  }
+  go('reading');
 }
 
 async function openPdfResult(result) {

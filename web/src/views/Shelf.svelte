@@ -1,7 +1,7 @@
 <script>
   import Icon from '../lib/Icon.svelte';
   import BookCover from '../components/BookCover.svelte';
-  import { app, act, openPdfImport, toast, refreshEmotionBooks, refreshCastBooks } from '../lib/state.svelte.js';
+  import { app, act, openPdfImport, openPdfReview, openEpubEditor, toast, refreshEmotionBooks, refreshCastBooks } from '../lib/state.svelte.js';
   import { confirm, choose } from '../lib/confirm.svelte.js';
   import { bookSections } from '../lib/emotions.js';
 
@@ -200,6 +200,7 @@
 <section class="page">
   <div class="page-head">
     <h1>Okuma</h1>
+    <button class="btn" onclick={() => openEpubEditor(null, 'reading')} title="Mevcut bir EPUB dosyasının içindekilerini, bölüm sırasını ve metnini düzenle"><Icon name="pencil" size={16} />EPUB düzenle</button>
     <button class="btn" onclick={() => openPdfImport(null, 'reading')} title="PDF'yi (taranmış ya da metinli) okuyup EPUB kitap yapar"><Icon name="fileText" size={16} />PDF'den kitap</button>
     <button class="btn primary" onclick={add}><Icon name="plus" size={16} />Kitap ekle</button>
   </div>
@@ -242,6 +243,12 @@
 {#if menu}
   <div class="menu" style:left="{menu.x}px" style:top="{menu.y}px">
     <button onclick={() => open(menu.book)}><Icon name="book" size={15} />Aç</button>
+    <button disabled={!menu.book.exists} onclick={() => { const p = menu.book.path; menu = null; openEpubEditor(p, 'reading'); }}>
+      <Icon name="pencil" size={15} />EPUB'ı düzenle</button>
+    {#if menu.book.has_pdf_work}
+      <button disabled={!menu.book.exists} onclick={() => { const p = menu.book.path; menu = null; openPdfReview(p, 'reading'); }}>
+        <Icon name="fileText" size={15} />PDF gözden geçir</button>
+    {/if}
     {#if app.emotionJob?.book === menu.book.id}
       <button onclick={() => { menu = null; act('tts_emotions_cancel'); }}><Icon name="stop" size={15} />Duygu etiketlemeyi durdur</button>
     {:else}

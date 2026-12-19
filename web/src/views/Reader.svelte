@@ -2,7 +2,7 @@
   // Okuma ekrani ve sesli okuma (Cevirgec Reader): bolum cizimi, icindekiler, yer imleri, cumle cumle okuma.
   import { tick, untrack } from 'svelte';
   import Icon from '../lib/Icon.svelte';
-  import { app, act, toast, saveReaderPrefs, saveTtsPrefs, READER_DEFAULTS } from '../lib/state.svelte.js';
+  import { app, act, toast, saveReaderPrefs, saveTtsPrefs, READER_DEFAULTS, openEpubEditor } from '../lib/state.svelte.js';
   import { call } from '../lib/api.js';
   import { confirm, choose } from '../lib/confirm.svelte.js';
   import { segment, QUOTE_DEFAULTS } from '../lib/sentences.js';
@@ -668,6 +668,10 @@
       <div class="ttl"><b>{book.title}</b><small>{sectionTitle}</small></div>
       <button class="icon-btn" class:on={bookmarkHere} title={bookmarkHere ? 'Yer imini kaldır' : 'Yer imi ekle'} onclick={toggleBookmark}>
         <Icon name={bookmarkHere ? 'bookmarkOn' : 'bookmark'} /></button>
+      {#if book.path}
+        <button class="icon-btn" title="EPUB'ı düzenle" aria-label="EPUB'ı düzenle" onclick={() => { savePosition(true); openEpubEditor(book.path, 'reading'); }}>
+          <Icon name="pencil" /></button>
+      {/if}
       <button class="icon-btn" title="Tam ekran okuma: yalnızca okunan parça" disabled={!sentences.length} onclick={openFocus}><Icon name="expand" /></button>
       <button class="icon-btn aa-btn" class:on={showAa} title="Görünüm" onclick={() => (showAa = !showAa)}><Icon name="type" /></button>
       <button class="icon-btn" class:on={chatOpen} title="Kitaba sor" onclick={() => (chatOpen = !chatOpen)}><Icon name="message" /></button>

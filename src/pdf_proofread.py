@@ -10,8 +10,10 @@ Tum sayfayi yeniden yazdirmak yerine yalnizca kesin OCR/tarama hatalarini kisa J
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
+import threading
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -101,6 +103,7 @@ def validate_patch(wrong, right):
     return {'wrong': wrong, 'right': right}
 
 
+@functools.lru_cache(maxsize=2048)
 def _hyphen_pattern(phrase):
     """'zamanırı' icin ham OCR metninde 'za-\\nmanırı' gibi satir sonu tireli halini de yakalayan regex."""
     # Her karakter arasina istege bagli '-\\s*\\n\\s*' izin ver (yalnizca harf-harf gecisinde).
@@ -122,17 +125,26 @@ def _matches_in_text(text, wrong):
     return bool(_hyphen_pattern(wrong).search(text))
 
 
-def apply_patches(text, patches):
-    """Onayli yamalari bir sayfanin ham metnine uygular; (yeni metin, uygulanan yamalar)."""
+def apply_patches(text, patches, trusted=False):
+    """Onayli yamalari bir sayfanin ham metnine uygular; (yeni metin, uygulanan yamalar).
+    trusted=True ise yamalar onceden validate_patch'ten gecmistir (load_store ciktisi)."""
     if not text or not patches:
         return text, []
     current = text
     applied = []
     for item in patches:
-        checked = validate_patch(item.get('wrong'), item.get('right')) if isinstance(item, dict) else None
-        if not checked:
+        if not isinstance(item, dict):
             continue
-        wrong, right = checked['wrong'], checked['right']
+        if trusted:
+            wrong, right = item.get('wrong'), item.get('right')
+            if not wrong or not right:
+                continue
+            checked = {'wrong': wrong, 'right': right}
+        else:
+            checked = validate_patch(item.get('wrong'), item.get('right'))
+            if not checked:
+                continue
+            wrong, right = checked['wrong'], checked['right']
         if wrong in current:
             current = current.replace(wrong, right)
             applied.append(checked)
@@ -234,15 +246,42 @@ def parse_response(raw, default_page=None, valid_pages=None):
 
 
 # ---------------------------------------------------------------------- onbellek
+_STORE_LOCK = threading.RLock()
+_STORE_CACHE = {}           # str(path) -> (mtime_ns, size, parsed_dict)
+_STORE_CACHE_LIMIT = 8
+
+
 def store_path(work):
     return Path(work) / STORE_FILE
 
 
-def load_store(work):
-    """{'version': 1, 'model': str, 'done': [int], 'patches': {'10': [{'wrong', 'right'}]}}."""
+def _copy_store(data):
+    return {
+        'version': STORE_VERSION,
+        'model': data['model'],
+        'done': list(data['done']),
+        'patches': {k: [dict(p) for p in v] for k, v in data['patches'].items()},
+    }
+
+
+def _read_store_cached(work):
+    """duzeltme-llm.json dosyasini (mtime_ns, size) anahtariyla bellekte tutar (salt okunur kullanim icin)."""
     empty = {'version': STORE_VERSION, 'model': '', 'done': [], 'patches': {}}
+    path = store_path(work)
     try:
-        data = json.loads(store_path(work).read_bytes().decode('utf-8'))
+        stat = path.stat()
+    except OSError:
+        with _STORE_LOCK:
+            _STORE_CACHE.pop(str(path), None)
+        return empty
+    sig = (stat.st_mtime_ns, stat.st_size)
+    cache_key = str(path)
+    with _STORE_LOCK:
+        hit = _STORE_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+    try:
+        data = json.loads(path.read_bytes().decode('utf-8'))
     except (OSError, ValueError):
         return empty
     if not isinstance(data, dict):
@@ -257,7 +296,17 @@ def load_store(work):
                  and (checked := validate_patch(item.get('wrong'), item.get('right')))]
         if valid:
             patches[str(int(key))] = valid
-    return {'version': STORE_VERSION, 'model': str(data.get('model') or ''), 'done': done, 'patches': patches}
+    parsed = {'version': STORE_VERSION, 'model': str(data.get('model') or ''), 'done': done, 'patches': patches}
+    with _STORE_LOCK:
+        if len(_STORE_CACHE) >= _STORE_CACHE_LIMIT:
+            _STORE_CACHE.pop(next(iter(_STORE_CACHE)))
+        _STORE_CACHE[cache_key] = (sig, parsed)
+    return parsed
+
+
+def load_store(work):
+    """{'version': 1, 'model': str, 'done': [int], 'patches': {'10': [{'wrong', 'right'}]}}."""
+    return _copy_store(_read_store_cached(work))
 
 
 def save_store(work, data):
@@ -272,6 +321,8 @@ def save_store(work, data):
     temp = path.with_suffix('.tmp')
     temp.write_bytes(json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8'))
     temp.replace(path)
+    with _STORE_LOCK:
+        _STORE_CACHE.pop(str(path), None)
     return payload
 
 
@@ -280,6 +331,8 @@ def clear_store(work, page=None):
     path = store_path(work)
     if page is None:
         path.unlink(missing_ok=True)
+        with _STORE_LOCK:
+            _STORE_CACHE.pop(str(path), None)
         return {'version': STORE_VERSION, 'model': '', 'done': [], 'patches': {}}
     page = int(page)
     data = load_store(work)
@@ -287,16 +340,18 @@ def clear_store(work, page=None):
     data['patches'].pop(str(page), None)
     if not data['done'] and not data['patches']:
         path.unlink(missing_ok=True)
+        with _STORE_LOCK:
+            _STORE_CACHE.pop(str(path), None)
         return data
     return save_store(work, data)
 
 
 def page_patches(work, page):
-    return list(load_store(work)['patches'].get(str(int(page)), []))
+    return [dict(p) for p in _read_store_cached(work)['patches'].get(str(int(page)), ())]
 
 
 def store_summary(work):
-    data = load_store(work)
+    data = _read_store_cached(work)
     pages = sorted(int(k) for k in data['patches'])
     total = sum(len(v) for v in data['patches'].values())
     return {'model': data['model'], 'done': len(data['done']), 'fixed_pages': pages, 'fixes': total}

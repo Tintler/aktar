@@ -161,10 +161,12 @@ class PdfMixin:
 
     # ------------------------------------------------------------------ gozden gecirme
     def _pdf_work(self, path):
-        pdf = Path(str(path))
-        if not pdf.is_file():
-            raise ValueError('PDF bulunamadı: ' + str(path))
-        return pdf, pdf_book.work_dir(pdf)
+        return pdf_book.resolve_source(path)
+
+    def _pdf_label(self, pdf, work, raw_path):
+        if pdf is not None:
+            return str(pdf), pdf.name
+        return str(raw_path), work.name
 
     def _pdf_call(self, action):
         try:
@@ -179,7 +181,8 @@ class PdfMixin:
             pdf, work = self._pdf_work(path)
             if self._pdf_running():
                 raise ValueError('PDF okunurken gözden geçirilemez; okuma bitince açın.')
-            return dict(pdf_book.review(pdf, work, self._log, bool(redetect)), path=str(pdf), name=pdf.name)
+            key_path, name = self._pdf_label(pdf, work, path)
+            return dict(pdf_book.review(pdf, work, self._log, bool(redetect)), path=key_path, name=name)
         return self._pdf_call(run)
 
     def pdf_page(self, path, page):
@@ -210,7 +213,8 @@ class PdfMixin:
         def run():
             pdf, work = self._pdf_work(path)
             pdf_book.save_book(work, dict(data or {}, auto=False))
-            return dict(pdf_book.review(pdf, work, self._log), path=str(pdf), name=pdf.name)
+            key_path, name = self._pdf_label(pdf, work, path)
+            return dict(pdf_book.review(pdf, work, self._log), path=key_path, name=name)
         return self._pdf_call(run)
 
     def pdf_rebuild(self, path, target='reading'):
@@ -218,12 +222,14 @@ class PdfMixin:
         def run():
             pdf, work = self._pdf_work(path)
             epub, info = pdf_book.build_epub(pdf, work, log=self._log)
-            result = {'path': str(pdf), 'epub': str(epub), 'target': target, **info}
+            key_path, _name = self._pdf_label(pdf, work, path)
+            result = {'path': key_path, 'epub': str(epub), 'target': target, **info}
             if target == 'reading':
                 added = self.shelf_add([str(epub)])
                 if added and added.get('added'):
                     result['book_id'] = added['added'][0]
-                    getattr(self._shelf(), '_cache', {}).pop(result['book_id'], None)   # eski bolumler gosterilmesin
+                    self._shelf().refresh(result['book_id'])   # eski bolumler ve ustveri guncellensin
+                    self._emit('shelf', {'books': self._shelf().list(), 'added': [], 'errors': []})
             return result
         return self._pdf_call(run)
 
@@ -236,6 +242,7 @@ class PdfMixin:
             pdf, work = self._pdf_work(path)
         except ValueError as error:
             return {'error': str(error)}
+        key_path, name = self._pdf_label(pdf, work, path)
         stop = threading.Event()
         self._pdf_stop = stop
         self._pdf_uses_llm = True
@@ -245,23 +252,25 @@ class PdfMixin:
                 book = pdf_book.load_book(work)
                 raw = pdf_book.load_raw_texts(pdf, work)
                 language = book.get('language') or pdf_book.detect_language('\n'.join(raw))
-                self._emit('pdf_proofread', {'path': str(pdf), 'done': 0, 'total': len(raw)})
+                self._emit('pdf_proofread', {'path': key_path, 'done': 0, 'total': len(raw)})
                 summary_llm = self._pdf_run_proofread(
                     pdf, work, language, stop,
-                    lambda done, total: self._emit('pdf_proofread', {'path': str(pdf), 'done': done, 'total': total}),
+                    lambda done, total: self._emit('pdf_proofread', {'path': key_path, 'done': done, 'total': total}),
                     model=model,
                 )
-                review_data = dict(pdf_book.review(pdf, work, self._log), path=str(pdf), name=pdf.name)
-                self._emit('pdf_proofread', {'path': str(pdf), 'finished': True,
+                pdf_book.invalidate_cache(work)
+                review_data = dict(pdf_book.review(pdf, work, self._log), path=key_path, name=name)
+                self._emit('pdf_proofread', {'path': key_path, 'finished': True,
                                              'summary': review_data, 'proofread': summary_llm})
             except pdf_proofread.Cancelled as error:
-                review_data = dict(pdf_book.review(pdf, work, self._log), path=str(pdf), name=pdf.name)
-                self._emit('pdf_proofread', {'path': str(pdf), 'finished': True, 'cancelled': True,
+                pdf_book.invalidate_cache(work)
+                review_data = dict(pdf_book.review(pdf, work, self._log), path=key_path, name=name)
+                self._emit('pdf_proofread', {'path': key_path, 'finished': True, 'cancelled': True,
                                              'error': str(error), 'summary': review_data,
                                              'proofread': pdf_proofread.store_summary(work)})
             except Exception as error:
                 self._log(f'HATA: PDF OCR düzeltme yapılamadı: {error}')
-                self._emit('pdf_proofread', {'path': str(pdf), 'finished': True, 'error': str(error)})
+                self._emit('pdf_proofread', {'path': key_path, 'finished': True, 'error': str(error)})
             finally:
                 self._pdf_uses_llm = False
 
@@ -304,6 +313,7 @@ class PdfMixin:
                         patches = applied
                 else:
                     patches = pdf_proofread.proofread_page(texts, number, language, ask, work=work, model=chosen)
+                    pdf_book.invalidate_cache(work)
             finally:
                 if loaded:
                     unload_models(client, loaded)
@@ -323,7 +333,9 @@ class PdfMixin:
         def run():
             pdf, work = self._pdf_work(path)
             pdf_proofread.clear_store(work, None if page is None else int(page))
-            result = {'summary': dict(pdf_book.review(pdf, work, self._log), path=str(pdf), name=pdf.name)}
+            pdf_book.invalidate_cache(work)
+            key_path, name = self._pdf_label(pdf, work, path)
+            result = {'summary': dict(pdf_book.review(pdf, work, self._log), path=key_path, name=name)}
             if page is not None:
                 result['view'] = pdf_book.page_view(pdf, work, int(page))
             return result

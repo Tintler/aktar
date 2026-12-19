@@ -21,6 +21,7 @@
   import TextSpeech from './views/TextSpeech.svelte';
   import Game from './views/Game.svelte';
   import PdfReview from './views/PdfReview.svelte';
+  import EpubEditor from './views/EpubEditor.svelte';
   import Settings from './views/Settings.svelte';
   import Player from './views/Player.svelte';
   import VideoChat from './components/VideoChat.svelte';
@@ -51,7 +52,9 @@
   ];
   // Oynatici / belge acikken, dosya nereden acildiysa o menu ogesi vurgulanir.
   const active = (key) => app.view === key
-    || (['player', 'document'].includes(app.view) && key === (app.fileOrigin === 'files' ? 'files' : 'library'));
+    || (['player', 'document'].includes(app.view) && key === (app.fileOrigin === 'files' ? 'files' : 'library'))
+    || (app.view === 'pdfreview' && key === (app.pdfReview?.target === 'books' ? 'books' : 'reading'))
+    || (app.view === 'epubeditor' && key === (app.epubEditor?.target === 'books' ? 'books' : 'reading'));
   const issues = $derived(app.view === 'console' ? 0 : app.log.filter((line) => /\b(HATA|Hata|hata)\b/.test(line)).length);
   let seenIssues = $state(0);
   $effect(() => {
@@ -174,6 +177,7 @@
       {:else if app.view === 'speech'}<TextSpeech />
       {:else if app.view === 'game'}<Game />
       {:else if app.view === 'pdfreview' && app.pdfReview}{#key app.pdfReview.path}<PdfReview />{/key}
+      {:else if app.view === 'epubeditor' && app.epubEditor}{#key app.epubEditor.path}<EpubEditor />{/key}
       {:else if app.view === 'player'}<Player />
       {:else if app.view === 'document'}<Document />
       {:else}<Settings />{/if}
