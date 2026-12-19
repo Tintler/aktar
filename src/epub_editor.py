@@ -246,7 +246,7 @@ def _merge_xhtml(archive, sources, title, language):
         doc = decode_document(archive.read(member), member)
         if idx == 0:
             links = re.findall(r'<link\b[^>]*/?>', doc, re.I)
-            head_links = ''.join(links)
+            head_links = ''.join(link if link.endswith('/>') else link[:-1] + '/>' for link in links)
         match = _BODY_INNER.search(doc)
         bodies.append(match.group(1) if match else doc)
     joined = '\n<hr class="merged-break"/>\n'.join(b.strip() for b in bodies if b.strip())
@@ -496,7 +496,7 @@ def save(epub_path, data, output_path=None):
                           if cover_meta_id and any(it[0] == cover_meta_id for it in preserved_manifest) else '')
         opf_bytes = (
             '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="bookid">'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">'
             '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
             f'<dc:identifier id="bookid">{html.escape(ident)}</dc:identifier>'
             f'<dc:title>{html.escape(title)}</dc:title>'

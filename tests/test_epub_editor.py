@@ -98,6 +98,26 @@ class EpubEditorTests(unittest.TestCase):
             self.assertIn('OEBPS/images/kapak.jpg', names)
             self.assertIn('OEBPS/images/fig1.png', names)
             self.assertIn('OEBPS/styles/main.css', names)
+            # Calibre ve EPUB 3 okuyucular icin kati XML namespace dogrulamasi (F249).
+            import xml.etree.ElementTree as ET
+            opf_ns = '{http://www.idpf.org/2007/opf}'
+            dc_ns = '{http://purl.org/dc/elements/1.1/}'
+            ncx_ns = '{http://www.daisy.org/z3986/2005/ncx/}'
+            xhtml_ns = '{http://www.w3.org/1999/xhtml}'
+            pkg = ET.fromstring(zf.read('OEBPS/content.opf'))
+            self.assertEqual(pkg.tag, opf_ns + 'package')
+            self.assertEqual(pkg.findtext(f'{opf_ns}metadata/{dc_ns}title'), 'Yeni Başlık')
+            itemrefs = pkg.findall(f'{opf_ns}spine/{opf_ns}itemref')
+            self.assertEqual(len(itemrefs), 4)
+            manifest_ids = {el.attrib['id'] for el in pkg.findall(f'{opf_ns}manifest/{opf_ns}item')}
+            for ref in itemrefs:
+                self.assertIn(ref.attrib['idref'], manifest_ids)
+            ncx = ET.fromstring(zf.read('OEBPS/toc.ncx'))
+            self.assertEqual(ncx.tag, ncx_ns + 'ncx')
+            self.assertTrue(len(ncx.findall(f'.//{ncx_ns}navPoint')) >= 3)
+            nav = ET.fromstring(zf.read('OEBPS/nav.xhtml'))
+            self.assertEqual(nav.tag, xhtml_ns + 'html')
+            self.assertIsNotNone(nav.find(f'.//{xhtml_ns}nav'))
         book = EpubBook(self.epub)
         self.assertEqual([(e['title'], e['depth']) for e in book.toc],
                          [('Yeniden Adlı', 0), ('Kısım Bir', 0), ('Bölüm Bir', 1)])

@@ -2,6 +2,12 @@
 
 Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/) düzenindedir: yeni özellik ikinci, yalnızca düzeltme üçüncü sayıyı artırır. Ayrıntılı geçmiş `git log` içindeki `F<numara>` commit'lerindedir.
 
+## 2.60.1 — 2026-12-19
+
+### Düzeltilen
+
+- **Düzenlenen EPUB'ların Calibre'de açılmaması (`Spineless: Book is empty, no content in spine`):** EPUB düzenleyici `content.opf` dosyasında kök `<package>` ad alanını `http://www.idpf.org/2007/opf` yerine yanlışlıkla `http://www.idpf.org/opf` olarak yazıyordu. Ad alanı düzeltildi; 2.60.0 ile kaydedilmiş bir EPUB'ı tekrar *EPUB düzenle → Kaydet ve oku* ile kaydetmek dosyayı otomatik onarır.
+
 ## 2.60.0 — 2026-12-19
 
 ### Düzeltilen
